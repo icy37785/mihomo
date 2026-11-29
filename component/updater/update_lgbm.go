@@ -117,44 +117,53 @@ func UpdateLgbmModelDatabase() error {
 	return nil
 }
 
-func getLgbmModelUpdateTime() (time time.Time, err error) {
-	fileInfo, err := os.Stat(C.Path.SmartModel())
+func getLgbmModelUpdateTime() (time.Time, error) {
+	path := C.Path.SmartModel()
+	if path == "" {
+		return time.Time{}, fmt.Errorf("can't resolve LightGBM model in %q", C.Path.HomeDir())
+	}
+	fileInfo, err := os.Stat(path)
 	if err == nil {
 		return fileInfo.ModTime(), nil
 	}
-	return
+	return time.Time{}, err
 }
 
 func RegisterLgbmUpdater() {
-	if lgbmUpdateInterval <= 0 {
-		log.Errorln("[Smart] Invalid update interval: %d", lgbmUpdateInterval)
+	intervalHours := lgbmUpdateInterval
+	if intervalHours <= 0 {
+		log.Errorln("[Smart] Invalid update interval: %d", intervalHours)
 		return
 	}
 
+	interval := time.Duration(intervalHours) * time.Hour
 	go func() {
-		ticker := time.NewTicker(time.Duration(lgbmUpdateInterval) * time.Hour)
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
-
-		lastUpdate, err := getLgbmModelUpdateTime()
-		if err != nil {
-			log.Errorln("[Smart] Get LightGBM model update time error: %s", err.Error())
-			return
-		}
-
-		log.Infoln("[Smart] last update time %s", lastUpdate)
-		if lastUpdate.Add(time.Duration(lgbmUpdateInterval) * time.Hour).Before(time.Now()) {
-			log.Infoln("[Smart] Model has not been updated for %v, update now", time.Duration(lgbmUpdateInterval)*time.Hour)
-			if err := UpdateLgbmModelDatabase(); err != nil {
-				log.Errorln("[Smart] Failed to update LightGBM model: %s", err.Error())
-				return
-			}
-		}
-
-		for range ticker.C {
-			log.Infoln("[Smart] updating model every %d hours", lgbmUpdateInterval)
-			if err := UpdateLgbmModelDatabase(); err != nil {
-				log.Errorln("[Smart] Failed to update LightGBM model: %s", err.Error())
-			}
-		}
+		runLgbmUpdater(interval, ticker.C)
 	}()
+}
+
+func runLgbmUpdater(interval time.Duration, ticks <-chan time.Time) {
+	lastUpdate, err := getLgbmModelUpdateTime()
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		log.Infoln("[Smart] LightGBM model is missing, update now")
+	case err != nil:
+		log.Errorln("[Smart] Get LightGBM model update time error: %s", err)
+	default:
+		log.Infoln("[Smart] last update time %s", lastUpdate)
+	}
+	if errors.Is(err, os.ErrNotExist) || (err == nil && lastUpdate.Add(interval).Before(time.Now())) {
+		if err := UpdateLgbmModelDatabase(); err != nil {
+			log.Errorln("[Smart] Failed to update LightGBM model at startup; will retry on the next scheduled update: %s", err)
+		}
+	}
+
+	for range ticks {
+		log.Infoln("[Smart] updating model every %v", interval)
+		if err := UpdateLgbmModelDatabase(); err != nil {
+			log.Errorln("[Smart] Failed to update LightGBM model: %s", err)
+		}
+	}
 }

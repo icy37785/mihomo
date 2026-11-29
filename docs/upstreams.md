@@ -97,3 +97,37 @@ TCP 回归通过完整 tunnel、域名规则和本地 SOCKS5 握手检查线上�
 不稳定记录，不把采用 CI 跳过设置的通过结果解释为所有压力场景均已通过。
 
 本次仅做本地集成；未推送代码，也未触发 GitHub Actions 发布。
+
+## qoli 审查：2026-11-30
+
+本地基准为 `4e369995`，qoli 基准为 `3efcc30c`。两个仓库的直接上游都是
+`vernesong/mihomo`，共同祖先为 `86ece769`。审查时上游 `Alpha` 的
+`d7c67333` 已在本地历史中。找到 qoli 向共同上游发出的
+[PR #15](https://github.com/vernesong/mihomo/pull/15)，仍处于开放状态，
+对应 9 月旧版 Smart 连接轮换及监控变更。下列 11 个增量提交均为 qoli 自己的补丁。
+
+| 来源提交（作者 Ronnie W.） | 本地处理 | 验证或依据 |
+| --- | --- | --- |
+| [`70b29c87`](https://github.com/qoli/mihomo-Alpha/commit/70b29c87fa7a4ef18378039b5c6568917ebe60a0) | 适配 LightGBM 定时重试 | 用本地 HTTP 服务截断首次模型下载。覆盖过期和缺失模型，下一轮 tick 均能保存新模型。 |
+| [`a1c312ed`](https://github.com/qoli/mihomo-Alpha/commit/a1c312edc5896b944a85bb30ccf684177bb1ba70) | 适配 Smart UDP 拨号预算 | 让第一候选等到其 deadline，验证第二候选仍能建连和写入 UDP winner。预算切片耗尽不作为节点失败。 |
+| [`70dcb22d`](https://github.com/qoli/mihomo-Alpha/commit/70dcb22d14d614442d20815515c5b47f6eff3593) | 适配 UDP 能力过滤 | 自动兜底和手动选点均覆盖 TCP-only 节点。返回明确的能力错误，避免实际发起拨号。 |
+| [`2aa4c057`](https://github.com/qoli/mihomo-Alpha/commit/2aa4c057) · [`739ecb57`](https://github.com/qoli/mihomo-Alpha/commit/739ecb57) | 参考隔离测试 | qoli 的协议及地址族测试通过。本地已按协议分开缓存 winner，新增回归检查 UDP winner 不写入 TCP 键。本地 singleflight 合并的是候选查询，拨号失败由各请求自行处理，地址族选举补丁依赖 qoli 的协调器。 |
+| [`fd988888`](https://github.com/qoli/mihomo-Alpha/commit/fd98888897dea82a8aa97436cb0de170e4f8c71e) | 适配 DoH 并发重置保护及 Smart 备用出口 | 8 个对同一失效 client 的重置复用同一个替代 client。备用出口的端到端结果见下。 |
+| [`3efcc30c`](https://github.com/qoli/mihomo-Alpha/commit/3efcc30c) | 暂缓 UDP 无回包冷却 | qoli 的测试覆盖后续选点、手动选点、已回包后空闲等场景。其冷却按节点和 wildcard 生效，单个目的地无回包可影响同 wildcard 的其他目的地。本地尚无足够证据确定通用 UDP/443 的回包预期。 |
+| [`003382c9`](https://github.com/qoli/mihomo-Alpha/commit/003382c9) · [`f2eb0e6d`](https://github.com/qoli/mihomo-Alpha/commit/f2eb0e6d) | 暂缓选路和流量监控改动 | qoli 的监控测试通过，覆盖关闭劣化连接及保留空闲和突发流量。这些改动把优先级及已有连接的生命周期交给不同策略，直接移植会改变本地单出口约定。 |
+| [`73af7fcd`](https://github.com/qoli/mihomo-Alpha/commit/73af7fcd) · [`2abdb64e`](https://github.com/qoli/mihomo-Alpha/commit/2abdb64e) | 借鉴解包和运行验收 | 在 Apple Silicon 的 Linux AMD64 容器验证本地 AMD64-v3 产物。UPX 将解包后的体积从 62.21 MB 降至 16.33 MB，GZIP 从 23.02 MB 降至 16.33 MB。压缩校验、GZIP 解包后逐字节比较、`-v` 和最小配置测试通过。容器内连续五次 `-v` 耗时从 1.20 秒增至 14.64 秒。默认发布尚未启用 UPX，原生部署环境的启动耗时和内存成本尚未测量。 |
+
+本地回归先用改动前行为对照，复现了更新协程退出、UDP 候选预算不足、
+TCP-only 节点收到 UDP 拨号以及 DoH 重复重建。改动后相关回归以 `-race -count=5` 通过。
+普通及 `with_gvisor` 全仓测试按发布 CI 的跳过设置通过，三个改动包通过 `go vet`。
+
+### 剩余 Smart 改动的本地对照
+
+- [qoli `fd988888`](https://github.com/qoli/mihomo-Alpha/commit/fd98888897dea82a8aa97436cb0de170e4f8c71e) 的备用出口已适配。通过实际 Smart 组及本地 TLS 服务分别卡住 TLS 握手和 DoH 响应。基线在 750 ms 截止时间耗尽，适配后约 380 ms 返回并在下一次查询复用备用连接。主出口正常或手动固定时未拨备用节点。适用范围为显式指向 Smart 的 HTTPS DNS，包括经 selector 指向 Smart。HTTP/3 和规则路由沿用已有路径。
+- [qoli `2aa4c057`](https://github.com/qoli/mihomo-Alpha/commit/2aa4c057) · [`739ecb57`](https://github.com/qoli/mihomo-Alpha/commit/739ecb57) 的隔离场景已在本地补测。同一 Smart 目标的 IPv4 拨号挂起时，IPv6 可独立完成。另复现 UDP 换点使同目标的 TCP tracker 被关闭，正常 winner 切换已按协议隔离。
+- [qoli `3efcc30c`](https://github.com/qoli/mihomo-Alpha/commit/3efcc30c) 的 UDP 测试验证了下一会话绕行和原会话接收迟到回包。追加的对照中，`working.example.org` 在唯一出口上原可拨号，模拟 `silent.example.org` 无回包后，二者同被 wildcard 冷却拒绝。暂缓采用。
+- [qoli `003382c9`](https://github.com/qoli/mihomo-Alpha/commit/003382c9) · [`f2eb0e6d`](https://github.com/qoli/mihomo-Alpha/commit/f2eb0e6d) 在其分支通过了模拟低速关闭及空闲、突发流量保留测试。保持已有连接与本地同协议单出口要求有冲突，关闭持续低速连接的真实播放器恢复收益尚未测量。暂缓采用。
+
+单出口对照补测了 qoli 的 UDP 视频低速重选。唯一支持 UDP 的节点持续传输 8 KiB/s，
+三秒后会话被关闭，冷却期间重拨失败。原测试提供第二个支持 UDP 的节点时，新的会话可以切换。
+两组均为模拟流量，真实 YouTube 播放的卡顿和恢复时间尚未实测。
