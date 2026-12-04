@@ -52,8 +52,10 @@ var (
 
 type (
 	UnwrapMap struct {
-		Proxies []string `json:"proxies,omitempty"`
-		Ref     string   `json:"ref,omitempty"`
+		Proxies        []string            `json:"proxies,omitempty"`
+		Ref            string              `json:"ref,omitempty"`
+		SelectedAt     time.Time           `json:"-"`
+		EligibleHigher map[string]struct{} `json:"-"`
 	}
 
 	NodesWithWeights struct {
@@ -202,24 +204,44 @@ func (s *Store) StoreUnwrapResult(group, config string, target string, proxies [
 	}
 
 	targetKey := FormatDBKey(config, group, target)
-	if existing, expireTime, found := unwrapCache.GetWithExpire(targetKey); !found || len(existing.Proxies) == 0 || expireTime.Before(time.Now()) {
-		unwrapCache.Set(targetKey, UnwrapMap{Proxies: names})
-	}
+	unwrapCache.SetIf(targetKey, UnwrapMap{Proxies: names}, func(current UnwrapMap, expires time.Time, found bool) bool {
+		return !found || len(current.Proxies) == 0 || (expires.Before(time.Now()) && current.SelectedAt.IsZero())
+	})
 }
 
 func (s *Store) GetUnwrapResult(group, config, target string) (proxies []string, expired bool) {
+	entry, expired := s.GetUnwrapEntry(group, config, target)
+	return entry.Proxies, expired
+}
+
+// GetUnwrapEntry returns an immutable snapshot of the cached selection.
+func (s *Store) GetUnwrapEntry(group, config, target string) (UnwrapMap, bool) {
 	if target == "" {
-		return nil, false
+		return UnwrapMap{}, false
 	}
 
 	targetKey := FormatDBKey(config, group, target)
 	if value, expireTime, found := unwrapCache.GetWithExpire(targetKey); found {
 		if len(value.Proxies) > 0 {
-			return value.Proxies, expireTime.Before(time.Now())
+			return value, expireTime.Before(time.Now())
 		}
 	}
 
-	return nil, false
+	return UnwrapMap{}, false
+}
+
+// CommitTCPWinner publishes only against the same selection observed before dialing.
+func (s *Store) CommitTCPWinner(group, config, target string, selected []string, name string, at time.Time, higher map[string]struct{}) bool {
+	if target == "" {
+		return false
+	}
+	next := UnwrapMap{Proxies: []string{name}, SelectedAt: at, EligibleHigher: higher}
+	return unwrapCache.SetIf(FormatDBKey(config, group, target), next, func(current UnwrapMap, _ time.Time, _ bool) bool {
+		if len(selected) == 0 || len(current.Proxies) == 0 {
+			return len(selected) == len(current.Proxies)
+		}
+		return &selected[0] == &current.Proxies[0]
+	})
 }
 
 func (s *Store) DeleteUnwrapResult(group, config string, target string) {

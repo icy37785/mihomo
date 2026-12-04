@@ -96,6 +96,9 @@ If Go tests fail because the sandbox cannot write the Go build cache, rerun the 
 - Prefer merge commits over rebasing `Alpha`, because `Alpha` is a shared/release branch and merge commits preserve which upstream fork supplied the change.
 - For selective ports, record accepted, superseded, reverted, and rejected commits in the upstream review rather than merging the entire fork to mark it synchronized.
 - In Smart TCP, a dial failure may invalidate only the cache instance that selection observed. A request canceled before delivery must preserve that instance. Use a test that replaces the cache entry with a same-name node to verify the identity check.
+- Smart TCP candidates share the earlier of the caller deadline and the core TCP limit. A history-based head start controls when the scheduler launches the next candidates. An already-running candidate remains eligible until the shared deadline, a winner, or request cancellation. Retain real transport errors for health checks and close all undelivered connections.
+- Smart TCP priority reconsideration uses health eligibility at selection time and the selected winner timestamp. Reuse the observed cache entry as the expected value when publishing a new winner. A refresh of ranked candidates must preserve an entry carrying a successful priority selection.
+- An uncertain ordinary recovery result prevents an optional preview. Check each cause in a joined error, preserve the ordinary cursor, and verify the provider member snapshot again before accepting a preview result.
 
 ### 4. Validation & Error Matrix
 | Condition | Required response |

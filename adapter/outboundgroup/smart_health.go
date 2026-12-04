@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/metacubex/mihomo/adapter/outbound"
@@ -17,6 +19,13 @@ func onlyHTTPConnectServerErrors(err error) bool {
 	return allSmartDialErrors(err, func(err error) bool {
 		_, ok := err.(*outbound.HTTPConnectServerError)
 		return ok
+	})
+}
+
+func definiteRecoveryFailure(err error) bool {
+	return allSmartDialErrors(err, func(err error) bool {
+		_, httpError := err.(*outbound.HTTPConnectServerError)
+		return httpError || errors.Is(err, syscall.ECONNREFUSED)
 	})
 }
 
@@ -137,16 +146,23 @@ func (s *Smart) recheckStaleAlternatives(metadata *C.Metadata, failed string, di
 		return
 	}
 	target := metadata.Clone()
+	members := s.GetProxies(false)
 	batch := &smartRecoveryBatch{key: s.floodKey(target), failed: failed, recovered: make(chan struct{}), done: make(chan struct{})}
 	s.healthRecoverySince = time.Now()
 	if s.recoveryPreview != nil {
 		s.recoveryPreview.cancel()
 		batch.previousPreview = s.recoveryPreview.done
 	}
-	if s.recoveryEpisode == nil || s.recoveryEpisode.key != batch.key || s.recoveryEpisode.failed != failed {
-		s.recoveryEpisode = &smartRecoveryEpisode{key: batch.key, failed: failed, started: s.healthRecoverySince}
+	if s.recoveryEpisode == nil || s.recoveryEpisode.key != batch.key || s.recoveryEpisode.failed != failed ||
+		!sameRecoveryMembers(s.recoveryEpisode.members, members) {
+		if s.recoveryEpisode != nil && !sameRecoveryMembers(s.recoveryEpisode.members, members) {
+			s.healthRecoveryCursor = [maxSelected]int{}
+		}
+		s.recoveryEpisode = &smartRecoveryEpisode{key: batch.key, failed: failed, started: s.healthRecoverySince, members: members}
 	}
 	batch.episode = s.recoveryEpisode
+	batch.episode.pending = nil
+	batch.episode.lastRecovered = nil
 	s.healthRecoveryBatch.Store(batch)
 	go func() {
 		defer func() {
@@ -216,6 +232,9 @@ func (s *Smart) checkStaleAlternatives(metadata *C.Metadata, batch *smartRecover
 		return
 	}
 	members := s.GetProxies(false)
+	if !sameRecoveryMembers(members, batch.episode.members) {
+		return
+	}
 	cohort := s.staleRecoveryMembers(metadata, members, batch.failed)
 	if len(cohort) == 0 {
 		return
@@ -230,6 +249,7 @@ func (s *Smart) checkStaleAlternatives(metadata *C.Metadata, batch *smartRecover
 	defer cancel()
 	var wg sync.WaitGroup
 	var reportRecovered sync.Once
+	var inconclusive atomic.Bool
 	for _, p := range cohort {
 		p := p
 		wg.Add(1)
@@ -244,13 +264,16 @@ func (s *Smart) checkStaleAlternatives(metadata *C.Metadata, batch *smartRecover
 					})
 					close(batch.recovered)
 				})
+			} else if err != nil && !definiteRecoveryFailure(err) {
+				inconclusive.Store(true)
 			}
 		}()
 	}
 	wg.Wait()
 	s.healthRecoveryMu.Lock()
 	defer s.healthRecoveryMu.Unlock()
-	if batch.previewAt && s.recoveryEpisode == batch.episode && ctx.Err() == nil {
+	if batch.previewAt && s.recoveryEpisode == batch.episode && ctx.Err() == nil && !inconclusive.Load() &&
+		sameRecoveryMembers(s.GetProxies(false), batch.members) {
 		select {
 		case <-batch.recovered:
 		default:
@@ -291,7 +314,7 @@ func (s *Smart) dialWhileRecovering(ctx context.Context, metadata *C.Metadata, p
 	results := make(chan smartRecoveryDial)
 	launch := func(p C.Proxy, target *C.Metadata) {
 		go func() {
-			conn, elapsed, err := s.singleDialContext(child, p, target, start)
+			conn, elapsed, err := s.singleDialContext(child, p, target, time.Now())
 			select {
 			case results <- smartRecoveryDial{p, conn, elapsed, err}:
 			case <-child.Done():
@@ -313,10 +336,14 @@ func (s *Smart) dialWhileRecovering(ctx context.Context, metadata *C.Metadata, p
 	for pending != 0 || recovered != nil || previewTick != nil || previewDone != nil {
 		select {
 		case <-ctx.Done():
-			return smartRecoveryDial{err: ctx.Err()}, backup, backupError
+			return smartRecoveryDial{err: errors.Join(ctx.Err(), primaryError, backupError)}, backup, backupError
 		case result := <-results:
 			pending--
 			if result.err == nil {
+				if ctx.Err() != nil {
+					_ = result.conn.Close()
+					continue
+				}
 				return result, backup, backupError
 			}
 			if result.proxy.Name() == primary.Name() {
@@ -336,9 +363,11 @@ func (s *Smart) dialWhileRecovering(ctx context.Context, metadata *C.Metadata, p
 			}
 			if deadline, ok := ctx.Deadline(); ok && s.hasPendingPreview(batch) {
 				midpoint := start.Add(deadline.Sub(start) / 2)
-				previewTimer = time.NewTimer(time.Until(midpoint))
-				defer previewTimer.Stop()
-				previewTick = previewTimer.C
+				if time.Now().Before(midpoint) || time.Until(deadline)/2 >= time.Duration(s.testTimeout)*time.Millisecond {
+					previewTimer = time.NewTimer(time.Until(midpoint))
+					defer previewTimer.Stop()
+					previewTick = previewTimer.C
+				}
 			}
 		case <-previewTick:
 			previewTick = nil

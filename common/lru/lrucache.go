@@ -243,6 +243,24 @@ func (c *LruCache[K, V]) DeleteIf(key K, match func(V) bool) {
 	}
 }
 
+// SetIf replaces or inserts an entry when match accepts the current state.
+func (c *LruCache[K, V]) SetIf(key K, value V, match func(V, time.Time, bool) bool) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el, ok := c.cache[key]; ok {
+		if !match(el.Value.value, time.Unix(el.Value.expires, 0), true) {
+			return false
+		}
+	} else {
+		var empty V
+		if !match(empty, time.Time{}, false) {
+			return false
+		}
+	}
+	c.set(key, value)
+	return true
+}
+
 func (c *LruCache[K, V]) delete(key K) {
 	if le, ok := c.cache[key]; ok {
 		c.deleteElement(le)

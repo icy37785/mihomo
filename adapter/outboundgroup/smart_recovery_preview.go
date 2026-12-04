@@ -17,6 +17,7 @@ type smartRecoveryEpisode struct {
 	key           smartFloodKey
 	failed        string
 	started       time.Time
+	members       []C.Proxy
 	batches       uint64
 	pending       *smartRecoveryBatch
 	lastRecovered *smartRecoveryBatch
@@ -118,6 +119,7 @@ func (s *Smart) startRecoveryPreview(demand context.Context, metadata *C.Metadat
 	}
 	members := s.GetProxies(false)
 	if !sameRecoveryMembers(members, batch.members) {
+		batch.episode.pending = nil
 		return nil
 	}
 	expected, err := utils.NewUnsignedRanges[uint16](s.expectedStatus)

@@ -110,18 +110,20 @@ type Smart struct {
 	expectedStatus string
 	disableUDP     bool
 
-	dataCollector  *lightgbm.DataCollector
-	weightModel    *lightgbm.WeightModel
-	policyPriority []priorityRule
-	priorityCache  xsync.Map[string, float64]
-	sampleRate     float64
-	useLightGBM    bool
-	collectData    bool
-	preferASN      bool
-	hostFailLimit  atomic.Int32
-	tolerance      uint16
+	dataCollector           *lightgbm.DataCollector
+	weightModel             *lightgbm.WeightModel
+	policyPriority          []priorityRule
+	priorityCache           xsync.Map[string, float64]
+	priorityRecheckInterval time.Duration
+	sampleRate              float64
+	useLightGBM             bool
+	collectData             bool
+	preferASN               bool
+	hostFailLimit           atomic.Int32
+	tolerance               uint16
 
 	freshNodesGroup singleflight.Group[nodeResult]
+	tcpWinnerMu     sync.Mutex
 	memberIndexMu   sync.Mutex
 	memberIndex     atomic.Pointer[smartMemberIndex]
 
@@ -214,17 +216,18 @@ func NewSmart(option GroupCommonOption, smartOption SmartOption, emptyFallback C
 			EmptyFallback:  emptyFallback,
 			Providers:      providers,
 		}),
-		testUrl:        option.URL,
-		expectedStatus: option.ExpectedStatus,
-		configName:     configName,
-		disableUDP:     option.DisableUDP,
-		policyPriority: make([]priorityRule, 0),
-		sampleRate:     1,
-		useLightGBM:    smartOption.UseLightGBM,
-		collectData:    smartOption.CollectData,
-		preferASN:      smartOption.PreferASN,
-		tolerance:      smartOption.Tolerance,
-		lossSampler:    tcpstats.NewLossSampler(),
+		testUrl:                 option.URL,
+		expectedStatus:          option.ExpectedStatus,
+		configName:              configName,
+		disableUDP:              option.DisableUDP,
+		policyPriority:          make([]priorityRule, 0),
+		sampleRate:              1,
+		useLightGBM:             smartOption.UseLightGBM,
+		collectData:             smartOption.CollectData,
+		preferASN:               smartOption.PreferASN,
+		tolerance:               smartOption.Tolerance,
+		priorityRecheckInterval: time.Duration(option.Interval) * time.Second,
+		lossSampler:             tcpstats.NewLossSampler(),
 	}
 
 	s.hostFailLimit.Store(int32(s.maxFailedTimes))
@@ -252,56 +255,44 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 		return nil, err
 	}
 	dialStarted := time.Now()
-	proxies, pinned, keepPin, cached := s.selectCandidates(metadata, s.GetProxies(true), true)
+	ctx, cancel := context.WithTimeout(ctx, C.DefaultTCPTimeout)
+	defer cancel()
+	members := s.GetProxies(true)
+	proxies, pinned, keepPin, cached, priority := s.selectCandidates(metadata, members, true)
 	fixed := pinned && len(cached) == 0
-	if !pinned {
+	if fixed {
+		cached, _ = s.store.GetUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata))
+	}
+	if !pinned && !priority.reselect {
 		s.preferRecoveredExit(metadata, proxies)
 	}
-	var attempted []C.Proxy
-	var finalErr error
-	var groupErr error
-	allConnectErrors := true
-	var recoveryAttempt C.Proxy
-	var recoveryErr error
-
-	for i := 0; i < maxRetries && ctx.Err() == nil; i++ {
-		begin, end := smartDialBatchBounds(len(proxies), i, pinned)
-		if begin == end {
-			break
-		}
-
-		batch := proxies[begin:end]
-		var timeout time.Duration
-		for _, p := range batch {
-			if t := s.dialTimeout(metadata, p, C.DefaultTCPTimeout); t > timeout {
-				timeout = t
+	var probe *smartRecoveryBatch
+	if ctx.Err() == nil && !fixed && len(proxies) == 1 {
+		probe = s.recoveryBatchForDial(s.floodKey(metadata), proxies[0].Name())
+	}
+	var outcome smartTCPDialOutcome
+	if probe == nil {
+		stages := s.tcpDialStages(ctx, metadata, proxies, pinned, priority.reselect)
+		outcome = s.raceTCPDial(ctx, metadata, proxies, stages, !pinned && len(proxies) > 1)
+	} else {
+		result, backup, backupErr := s.dialWhileRecovering(ctx, metadata, proxies[0], time.Now(), probe)
+		outcome = smartTCPDialOutcome{smartRecoveryDial: result, attempted: []C.Proxy{proxies[0]}}
+		if result.err != nil {
+			outcome.failures = append(outcome.failures, result.err)
+			if backup != nil && backupErr != nil {
+				outcome.attempted = append(outcome.attempted, backup)
+				outcome.failures = append(outcome.failures, backupErr)
 			}
 		}
+	}
 
+	if outcome.err == nil {
 		if err := ctx.Err(); err != nil {
-			break
-		}
-		ctxDial, cancel := context.WithTimeout(ctx, timeout)
-		var result smartRecoveryDial
-		start := time.Now()
-		var probe *smartRecoveryBatch
-		if !fixed && i == 0 && len(proxies) == 1 {
-			probe = s.recoveryBatchForDial(s.floodKey(metadata), batch[0].Name())
-		}
-		if probe != nil {
-			result, recoveryAttempt, recoveryErr = s.dialWhileRecovering(ctxDial, metadata, batch[0], start, probe)
+			_ = outcome.conn.Close()
+			outcome.err = err
 		} else {
-			result.proxy, result.conn, result.elapsed, result.err = s.ParallelDialContext(ctxDial, batch, metadata, start, s.singleDialContext)
-		}
-		cancel()
-		p, c, connectTime, err := result.proxy, result.conn, result.elapsed, result.err
-		if ctx.Err() != nil && err == nil {
-			_ = c.Close()
-			err = ctx.Err()
-		}
-		if err == nil {
 			if !keepPin {
-				s.adoptUnwrapWinner(metadata, p)
+				s.adoptTCPWinner(ctx, metadata, outcome.proxy, cached, members, priority, fixed)
 			}
 			if !fixed {
 				s.finishRecoveryEpisode(s.floodKey(metadata), dialStarted)
@@ -310,49 +301,42 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 				s.floodRetries.clear(s.floodKey(metadata))
 			}
 			s.onDialSuccess()
-			return s.WrapConnWithMetric(c, p, metadata, connectTime), nil
+			return s.WrapConnWithMetric(outcome.conn, outcome.proxy, metadata, outcome.elapsed), nil
 		}
-		if tunnel.ShouldStopRetry(err) || errors.Is(err, context.Canceled) {
-			return nil, err
-		}
-		attempted = proxies[:end]
-		finalErr = err
-		if !onlySmartDeadlineErrors(err) {
-			groupErr = err
-		}
-		allConnectErrors = allConnectErrors && onlyHTTPConnectServerErrors(err)
 	}
-
-	if err := ctx.Err(); errors.Is(err, context.Canceled) || (err != nil && len(attempted) == 0) {
-		return nil, err
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return nil, ctx.Err()
 	}
-	if len(attempted) == 0 {
-		return nil, C.ErrNotSupport
+	if len(outcome.attempted) == 0 || tunnel.ShouldStopRetry(outcome.err) || errors.Is(outcome.err, context.Canceled) {
+		return nil, outcome.err
 	}
-	s.store.InvalidateUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata), cached)
-	if recoveryAttempt != nil {
-		attempted = append(append([]C.Proxy(nil), attempted...), recoveryAttempt)
-		allConnectErrors = allConnectErrors && onlyHTTPConnectServerErrors(recoveryErr)
-		if recoveryErr != nil && !isSmartDeadline(recoveryErr) && !errors.Is(recoveryErr, context.Canceled) && !tunnel.ShouldStopRetry(recoveryErr) {
-			groupErr = recoveryErr
-		}
+	if !fixed && !priority.reselect {
+		s.tcpWinnerMu.Lock()
+		s.store.InvalidateUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata), cached)
+		s.tcpWinnerMu.Unlock()
 	}
 	if !pinned && s.suppressStats.Load() {
-		s.floodRetries.record(s.floodKey(metadata), attempted)
+		s.floodRetries.record(s.floodKey(metadata), outcome.attempted)
 	}
-	if !fixed && len(proxies) == 1 && isSmartDeadline(finalErr) {
+	if !fixed && len(proxies) == 1 && isSmartDeadline(outcome.err) {
 		s.recheckStaleAlternatives(metadata, proxies[0].Name(), dialStarted)
+	}
+	var groupErr error
+	for _, failure := range outcome.failures {
+		if !onlySmartDeadlineErrors(failure) {
+			groupErr = errors.Join(groupErr, failure)
+		}
 	}
 	if ctx.Err() == nil && groupErr != nil {
 		check := s.healthCheck
-		if allConnectErrors {
+		if onlyHTTPConnectServerErrors(outcome.err) {
 			check = func() {
-				s.healthCheckUnless(func() bool { return s.dialCohortHealthy(attempted) || s.ctx.Err() != nil })
+				s.healthCheckUnless(func() bool { return s.dialCohortHealthy(outcome.attempted) || s.ctx.Err() != nil })
 			}
 		}
-		s.groupDialFailed(attempted, groupErr, check)
+		s.groupDialFailed(outcome.attempted, groupErr, check)
 	}
-	return nil, finalErr
+	return nil, outcome.err
 }
 
 func isSmartDeadline(err error) bool {
@@ -507,6 +491,9 @@ func (s *Smart) singleDialContext(ctx context.Context, proxy C.Proxy, metadata *
 	connectTime = time.Since(start).Milliseconds()
 
 	if err != nil {
+		if c != nil {
+			_ = c.Close()
+		}
 		// errors that stop the retry loop are not recorded as node failures
 		if tunnel.ShouldStopRetry(err) {
 			return nil, connectTime, err
@@ -517,12 +504,14 @@ func (s *Smart) singleDialContext(ctx context.Context, proxy C.Proxy, metadata *
 		}
 		return nil, connectTime, err
 	}
+	if c == nil {
+		return nil, connectTime, io.ErrUnexpectedEOF
+	}
 
 	return c, connectTime, nil
 }
 
-// dialTimeout converts the remembered connect time into a deadline: a node that was slow
-// before fails fast instead of holding the whole batch until the default timeout.
+// dialTimeout limits one UDP attempt using the remembered connect time.
 func (s *Smart) dialTimeout(metadata *C.Metadata, proxy C.Proxy, max time.Duration) time.Duration {
 	historyConnectTime := s.getHistoryConnectStats(metadata, proxy)
 	if historyConnectTime <= 0 {
@@ -730,6 +719,8 @@ func (s *Smart) Set(name string) error {
 }
 
 func (s *Smart) ForceSet(name string) {
+	s.tcpWinnerMu.Lock()
+	defer s.tcpWinnerMu.Unlock()
 	s.selected.Store(name)
 }
 
@@ -1015,11 +1006,11 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 // one node: a pinned target is dialed node by node, an unpinned one may race on its
 // first dial, which is the only moment a key can show more than one exit.
 func (s *Smart) selectProxies(metadata *C.Metadata, proxies []C.Proxy) ([]C.Proxy, bool, bool) {
-	selected, pinned, keepPin, _ := s.selectCandidates(metadata, proxies, false)
+	selected, pinned, keepPin, _, _ := s.selectCandidates(metadata, proxies, false)
 	return selected, pinned, keepPin
 }
 
-func (s *Smart) selectCandidates(metadata *C.Metadata, proxies []C.Proxy, exploreFlood bool) ([]C.Proxy, bool, bool, []string) {
+func (s *Smart) selectCandidates(metadata *C.Metadata, proxies []C.Proxy, tcpDial bool) ([]C.Proxy, bool, bool, []string, smartPrioritySelection) {
 	asnNumber := s.getASNCode(metadata)
 	dstIP := ""
 	if metadata.Host == "" {
@@ -1049,77 +1040,35 @@ func (s *Smart) selectCandidates(metadata *C.Metadata, proxies []C.Proxy, explor
 	if selected := s.selected.Load(); selected != "" {
 		for _, p := range proxies {
 			if p.Name() == selected {
-				return []C.Proxy{p}, true, false, nil
+				return []C.Proxy{p}, true, false, nil, smartPrioritySelection{}
 			}
 		}
-	}
-
-	computeFreshNodes := func(isUDP bool) ([]string, []float64) {
-		if proxiesName, weights := s.store.GetPrefetchResult(s.Name(), s.configName, metadata.SmartTarget, isUDP); len(proxiesName) > 0 {
-			return proxiesName, weights
-		}
-		if proxiesName, weights, err := s.store.GetBestProxyForTarget(s.Name(), s.configName, metadata.SmartTarget, isUDP); err == nil && len(proxiesName) > 0 {
-			return proxiesName, weights
-		}
-		return nil, nil
-	}
-
-	computeFreshSingleFlight := func(isUDP bool) ([]string, []float64) {
-		sfKey := metadata.SmartTarget + "|t"
-		if isUDP {
-			sfKey = metadata.SmartTarget + "|u"
-		}
-		res, _, _ := s.freshNodesGroup.Do(sfKey, func() (nodeResult, error) {
-			names, weights := computeFreshNodes(isUDP)
-			return nodeResult{names: names, weights: weights}, nil
-		})
-		return res.names, res.weights
-	}
-
-	// asynchronously update expired cache (stale-while-revalidate)
-	refreshUnwrapCache := func(isUDP bool) {
-		names, _ := computeFreshSingleFlight(isUDP)
-		if len(names) == 0 {
-			return
-		}
-		allProxies := s.GetProxies(true)
-		nameSet := make(map[string]bool, len(names))
-		for _, name := range names {
-			nameSet[name] = true
-		}
-		proxyByName := make(map[string]C.Proxy, len(names))
-		for _, p := range allProxies {
-			if name := p.Name(); nameSet[name] {
-				proxyByName[name] = p
-			}
-		}
-		resultProxies := make([]C.Proxy, 0, len(names))
-		for _, name := range names {
-			if p, ok := proxyByName[name]; ok {
-				resultProxies = append(resultProxies, p)
-			}
-		}
-		if len(resultProxies) > 0 {
-			s.store.StoreUnwrapResult(s.Name(), s.configName, smart.NetScopedTarget(metadata.SmartTarget, isUDP), resultProxies)
-		}
-	}
-
-	trySelector := func(isUDP bool) ([]string, []float64, bool) {
-		if proxiesName, expired := s.store.GetUnwrapResult(s.Name(), s.configName, smart.NetScopedTarget(metadata.SmartTarget, isUDP)); len(proxiesName) > 0 {
-			if expired {
-				go refreshUnwrapCache(isUDP)
-			}
-			return proxiesName, nil, true
-		}
-		names, weights := computeFreshSingleFlight(isUDP)
-		return names, weights, false
 	}
 
 	isUDP := metadata.NetWork == C.UDP
-	resultNames, resultWeights, pinned := trySelector(isUDP)
-	var cached []string
-	if pinned {
-		cached = resultNames
+	key := smart.NetScopedTarget(metadata.SmartTarget, isUDP)
+	entry, expired := s.store.GetUnwrapEntry(s.Name(), s.configName, key)
+	var priority smartPrioritySelection
+	if tcpDial && !isUDP && len(s.policyPriority) > 0 {
+		priority = s.checkTCPPriority(metadata, proxies, entry)
+		if len(entry.Proxies) == 0 {
+			priority.eligible = s.eligibleTCPMembers(metadata, proxies)
+		}
+		if priority.reselect {
+			names, weights := s.freshCandidateNames(metadata.SmartTarget, false)
+			ranked, _ := s.filterProxies(metadata, wildcardTarget, names, weights, proxies, len(proxies), false, nil)
+			candidates := s.priorityCandidates(proxies, ranked, priority)
+			return candidates, false, false, priority.entry.Proxies, priority
+		}
+	}
+	pinned := len(entry.Proxies) != 0
+	if expired && entry.SelectedAt.IsZero() && (isUDP || len(s.policyPriority) == 0) {
+		go s.refreshUnwrapCache(metadata.SmartTarget, isUDP)
+	}
+	resultNames := entry.Proxies
+	var resultWeights []float64
+	if !pinned {
+		resultNames, resultWeights = s.freshCandidateNames(metadata.SmartTarget, isUDP)
 	}
 
 	// a pin that cannot serve this network leaves it to the other one, so the candidates are
@@ -1127,19 +1076,60 @@ func (s *Smart) selectCandidates(metadata *C.Metadata, proxies []C.Proxy, explor
 	if pinned && isUDP && len(resultNames) > 0 && lo.ContainsBy(proxies, func(p C.Proxy) bool {
 		return p.Name() == resultNames[0] && !p.SupportUDP()
 	}) {
-		resultNames, resultWeights = computeFreshSingleFlight(isUDP)
+		resultNames, resultWeights = s.freshCandidateNames(metadata.SmartTarget, isUDP)
 		pinned = false
 	}
 
 	var retry *smartFloodAttempts
-	if exploreFlood && !pinned && !isUDP && s.suppressStats.Load() {
+	if tcpDial && !pinned && !isUDP && s.suppressStats.Load() {
 		retry = s.floodRetries.lookup(s.floodKey(metadata))
 	}
 	filtered, softSkipped := s.filterProxies(metadata, wildcardTarget, resultNames, resultWeights, proxies, maxSelected, isUDP, retry)
 	if retry != nil {
 		filtered = retry.prioritize(filtered, s.getPriorityFactor, maxSelected)
 	}
-	return filtered, pinned, pinned && softSkipped, cached
+	return filtered, pinned, pinned && softSkipped, entry.Proxies, priority
+}
+
+func (s *Smart) freshCandidateNames(target string, isUDP bool) ([]string, []float64) {
+	key := target + "|t"
+	if isUDP {
+		key = target + "|u"
+	}
+	res, _, _ := s.freshNodesGroup.Do(key, func() (nodeResult, error) {
+		if names, weights := s.store.GetPrefetchResult(s.Name(), s.configName, target, isUDP); len(names) > 0 {
+			return nodeResult{names: names, weights: weights}, nil
+		}
+		if names, weights, err := s.store.GetBestProxyForTarget(s.Name(), s.configName, target, isUDP); err == nil && len(names) > 0 {
+			return nodeResult{names: names, weights: weights}, nil
+		}
+		return nodeResult{}, nil
+	})
+	return res.names, res.weights
+}
+
+func (s *Smart) refreshUnwrapCache(target string, isUDP bool) {
+	names, _ := s.freshCandidateNames(target, isUDP)
+	if len(names) == 0 {
+		return
+	}
+	members := s.GetProxies(true)
+	var byName map[string]C.Proxy
+	if index := s.indexMembers(members); index != nil {
+		byName = index.byName
+	} else {
+		byName = make(map[string]C.Proxy, len(members))
+		for _, p := range members {
+			byName[p.Name()] = p
+		}
+	}
+	result := make([]C.Proxy, 0, len(names))
+	for _, name := range names {
+		if p := byName[name]; p != nil {
+			result = append(result, p)
+		}
+	}
+	s.store.StoreUnwrapResult(s.Name(), s.configName, smart.NetScopedTarget(target, isUDP), result)
 }
 
 func (s *Smart) getPriorityFactor(proxyName string) float64 {
