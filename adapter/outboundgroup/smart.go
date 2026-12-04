@@ -138,7 +138,10 @@ type Smart struct {
 
 	probeThrottle        smart.ProbeThrottle
 	healthRecovery       atomic.Bool
-	healthRecoveryCursor uint64
+	healthRecoveryCursor [maxSelected]int
+	healthRecoveryBatch  atomic.Pointer[smartRecoveryBatch]
+	healthRecoveryMu     sync.Mutex
+	healthRecoverySince  time.Time
 	recoveredExit        atomic.Pointer[smartRecoveredExit]
 	lossSampler          *tcpstats.LossSampler
 
@@ -246,6 +249,7 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	dialStarted := time.Now()
 	proxies, pinned, keepPin, cached := s.selectCandidates(metadata, s.GetProxies(true), true)
 	fixed := pinned && len(cached) == 0
 	if !pinned {
@@ -255,6 +259,8 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 	var finalErr error
 	var groupErr error
 	allConnectErrors := true
+	var recoveryAttempt C.Proxy
+	var recoveryErr error
 
 	for i := 0; i < maxRetries && ctx.Err() == nil; i++ {
 		begin, end := smartDialBatchBounds(len(proxies), i, pinned)
@@ -274,8 +280,20 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 			break
 		}
 		ctxDial, cancel := context.WithTimeout(ctx, timeout)
-		p, c, connectTime, err := s.ParallelDialContext(ctxDial, batch, metadata, time.Now(), s.singleDialContext)
+		var result smartRecoveryDial
+		start := time.Now()
+		probe := s.healthRecoveryBatch.Load()
+		if !fixed && i == 0 && len(proxies) == 1 && probe != nil && probe.matches(s.floodKey(metadata), batch[0].Name()) {
+			result, recoveryAttempt, recoveryErr = s.dialWhileRecovering(ctxDial, metadata, batch[0], start, probe)
+		} else {
+			result.proxy, result.conn, result.elapsed, result.err = s.ParallelDialContext(ctxDial, batch, metadata, start, s.singleDialContext)
+		}
 		cancel()
+		p, c, connectTime, err := result.proxy, result.conn, result.elapsed, result.err
+		if ctx.Err() != nil && err == nil {
+			_ = c.Close()
+			err = ctx.Err()
+		}
 		if err == nil {
 			if !keepPin {
 				s.adoptUnwrapWinner(metadata, p)
@@ -291,7 +309,7 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 		}
 		attempted = proxies[:end]
 		finalErr = err
-		if !isSmartDeadline(err) {
+		if !onlySmartDeadlineErrors(err) {
 			groupErr = err
 		}
 		allConnectErrors = allConnectErrors && onlyHTTPConnectServerErrors(err)
@@ -304,11 +322,18 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 		return nil, C.ErrNotSupport
 	}
 	s.store.InvalidateUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata), cached)
+	if recoveryAttempt != nil {
+		attempted = append(append([]C.Proxy(nil), attempted...), recoveryAttempt)
+		allConnectErrors = allConnectErrors && onlyHTTPConnectServerErrors(recoveryErr)
+		if recoveryErr != nil && !isSmartDeadline(recoveryErr) && !errors.Is(recoveryErr, context.Canceled) && !tunnel.ShouldStopRetry(recoveryErr) {
+			groupErr = recoveryErr
+		}
+	}
 	if !pinned && s.suppressStats.Load() {
 		s.floodRetries.record(s.floodKey(metadata), attempted)
 	}
 	if !fixed && len(proxies) == 1 && isSmartDeadline(finalErr) {
-		s.recheckStaleAlternatives(metadata, proxies[0].Name())
+		s.recheckStaleAlternatives(metadata, proxies[0].Name(), dialStarted)
 	}
 	if ctx.Err() == nil && groupErr != nil {
 		check := s.healthCheck
@@ -456,7 +481,10 @@ func (s *Smart) ParallelDialContext(ctx context.Context, proxies []C.Proxy, meta
 
 		case <-ctx.Done():
 			drainRemaining(n - received)
-			return nil, nil, 0, ctx.Err()
+			if len(errs) == 0 || errors.Is(ctx.Err(), context.Canceled) {
+				return nil, nil, 0, ctx.Err()
+			}
+			return nil, nil, 0, errors.Join(append(errs, ctx.Err())...)
 		}
 	}
 
@@ -1101,10 +1129,7 @@ func (s *Smart) selectCandidates(metadata *C.Metadata, proxies []C.Proxy, explor
 	}
 	filtered, softSkipped := s.filterProxies(metadata, wildcardTarget, resultNames, resultWeights, proxies, maxSelected, isUDP, retry)
 	if retry != nil {
-		filtered = retry.preferUntried(filtered)
-		if len(filtered) > maxSelected {
-			filtered = filtered[:maxSelected]
-		}
+		filtered = retry.prioritize(filtered, s.getPriorityFactor, maxSelected)
 	}
 	return filtered, pinned, pinned && softSkipped, cached
 }
@@ -2648,6 +2673,7 @@ func (s *Smart) Close() error {
 	}
 
 	s.wg.Wait()
+	s.waitForHealthRecovery()
 
 	if !flushQueueOnce.Swap(true) {
 		s.store.FlushQueue(true)

@@ -2,6 +2,7 @@ package outboundgroup
 
 import (
 	"net/netip"
+	"sort"
 	"sync"
 
 	"github.com/metacubex/mihomo/common/lru"
@@ -77,4 +78,48 @@ func (a *smartFloodAttempts) preferUntried(proxies []C.Proxy) []C.Proxy {
 		a.nodes = make(map[string]struct{})
 	}
 	return append(untried, tried...)
+}
+
+func (a *smartFloodAttempts) prioritize(proxies []C.Proxy, priority func(string) float64, limit int) []C.Proxy {
+	proxies = a.preferUntried(proxies)
+	factors := make(map[string]float64, len(proxies))
+	for _, p := range proxies {
+		factors[p.Name()] = priority(p.Name())
+	}
+	sort.SliceStable(proxies, func(i, j int) bool {
+		return factors[proxies[i].Name()] > factors[proxies[j].Name()]
+	})
+	if len(proxies) <= limit {
+		return proxies
+	}
+	// Reserve a place for each reachable tier before filling the rest by rank.
+	tiers := make(map[float64]bool)
+	keep := make([]bool, len(proxies))
+	count := 0
+	for i, p := range proxies {
+		factor := factors[p.Name()]
+		if !tiers[factor] {
+			tiers[factor], keep[i] = true, true
+			count++
+			if count == limit {
+				break
+			}
+		}
+	}
+	for i := range keep {
+		if count == limit {
+			break
+		}
+		if !keep[i] {
+			keep[i] = true
+			count++
+		}
+	}
+	selected := proxies[:0]
+	for i, p := range proxies {
+		if keep[i] {
+			selected = append(selected, p)
+		}
+	}
+	return selected
 }
