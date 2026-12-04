@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/common/atomic"
@@ -51,10 +52,11 @@ type internalProxyState struct {
 
 type Proxy struct {
 	C.ProxyAdapter
-	alive   atomic.Bool
-	history *queue.Queue[C.DelayHistory]
-	extra   xsync.Map[string, *internalProxyState]
-	hidden  bool
+	healthMu sync.Mutex
+	alive    atomic.Bool
+	history  *queue.Queue[C.DelayHistory]
+	extra    xsync.Map[string, *internalProxyState]
+	hidden   bool
 }
 
 // Adapter implements C.Proxy
@@ -193,41 +195,77 @@ func (p *Proxy) MarshalJSON() ([]byte, error) {
 // URLTest get the delay for the specified URL
 // implements C.Proxy
 func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (t uint16, err error) {
-	var satisfied bool
+	t, satisfied, err := p.measureURL(ctx, url, expectedStatus)
+	p.healthMu.Lock()
+	p.recordURLTest(url, t, err == nil, satisfied, time.Now(), true)
+	p.healthMu.Unlock()
+	return t, err
+}
 
-	defer func() {
-		alive := err == nil
-		record := C.DelayHistory{Time: time.Now()}
-		if alive {
-			record.Delay = t
+// PreviewURLTest returns a publisher for a positive measurement that can be
+// accepted after the same proxy opens the requested application connection.
+func (p *Proxy) PreviewURLTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) func() bool {
+	started := time.Now()
+	delay, satisfied, err := p.measureURL(ctx, url, expectedStatus)
+	if err != nil || !satisfied || ctx.Err() != nil {
+		return nil
+	}
+	observed := time.Now()
+	return func() bool {
+		p.healthMu.Lock()
+		defer p.healthMu.Unlock()
+		if state, ok := p.extra.Load(url); ok && state.history.Last().Time.After(started) {
+			return state.alive.Load()
 		}
+		p.recordURLTest(url, delay, true, true, observed, !p.history.Last().Time.After(started))
+		return true
+	}
+}
 
+// HasSuccessfulTestForURL checks the retained history for the same health URL.
+func (p *Proxy) HasSuccessfulTestForURL(url string) bool {
+	for _, sample := range p.DelayHistoryForTestUrl(url) {
+		if sample.Delay > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Proxy) recordURLTest(url string, t uint16, alive, satisfied bool, observed time.Time, updateGlobal bool) {
+	record := C.DelayHistory{Time: observed}
+	if alive {
+		record.Delay = t
+	}
+
+	if updateGlobal {
 		p.alive.Store(alive)
 		p.history.Put(record)
 		if p.history.Len() > defaultHistoriesNum {
 			p.history.Pop()
 		}
+	}
 
-		state, _ := p.extra.LoadOrStoreFn(url, func() *internalProxyState {
-			return &internalProxyState{
-				history: queue.New[C.DelayHistory](defaultHistoriesNum),
-				alive:   atomic.NewBool(true),
-			}
-		})
-
-		if !satisfied {
-			record.Delay = 0
-			alive = false
+	state, _ := p.extra.LoadOrStoreFn(url, func() *internalProxyState {
+		return &internalProxyState{
+			history: queue.New[C.DelayHistory](defaultHistoriesNum),
+			alive:   atomic.NewBool(true),
 		}
+	})
 
-		state.alive.Store(alive)
-		state.history.Put(record)
-		if state.history.Len() > defaultHistoriesNum {
-			state.history.Pop()
-		}
+	if !satisfied {
+		record.Delay = 0
+		alive = false
+	}
 
-	}()
+	state.alive.Store(alive)
+	state.history.Put(record)
+	if state.history.Len() > defaultHistoriesNum {
+		state.history.Pop()
+	}
+}
 
+func (p *Proxy) measureURL(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (t uint16, satisfied bool, err error) {
 	unifiedDelay := UnifiedDelay.Load()
 
 	addr, err := urlToMetadata(url)

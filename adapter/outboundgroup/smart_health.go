@@ -98,10 +98,14 @@ type smartRecoveredExit struct {
 }
 
 type smartRecoveryBatch struct {
-	key       smartFloodKey
-	failed    string
-	recovered chan struct{}
-	done      chan struct{}
+	key             smartFloodKey
+	failed          string
+	recovered       chan struct{}
+	done            chan struct{}
+	episode         *smartRecoveryEpisode
+	previewAt       bool
+	members         []C.Proxy
+	previousPreview <-chan struct{}
 }
 
 func (b *smartRecoveryBatch) matches(key smartFloodKey, failed string) bool {
@@ -135,11 +139,26 @@ func (s *Smart) recheckStaleAlternatives(metadata *C.Metadata, failed string, di
 	target := metadata.Clone()
 	batch := &smartRecoveryBatch{key: s.floodKey(target), failed: failed, recovered: make(chan struct{}), done: make(chan struct{})}
 	s.healthRecoverySince = time.Now()
+	if s.recoveryPreview != nil {
+		s.recoveryPreview.cancel()
+		batch.previousPreview = s.recoveryPreview.done
+	}
+	if s.recoveryEpisode == nil || s.recoveryEpisode.key != batch.key || s.recoveryEpisode.failed != failed {
+		s.recoveryEpisode = &smartRecoveryEpisode{key: batch.key, failed: failed, started: s.healthRecoverySince}
+	}
+	batch.episode = s.recoveryEpisode
 	s.healthRecoveryBatch.Store(batch)
 	go func() {
 		defer func() {
 			s.healthRecoveryMu.Lock()
 			defer s.healthRecoveryMu.Unlock()
+			if s.recoveryEpisode == batch.episode {
+				select {
+				case <-batch.recovered:
+					batch.episode.lastRecovered = batch
+				default:
+				}
+			}
 			close(batch.done)
 			s.healthRecoveryBatch.Store(nil)
 			s.healthRecovery.Store(false)
@@ -151,37 +170,62 @@ func (s *Smart) recheckStaleAlternatives(metadata *C.Metadata, failed string, di
 func (s *Smart) waitForHealthRecovery() {
 	s.healthRecoveryMu.Lock()
 	batch := s.healthRecoveryBatch.Load()
+	preview := s.recoveryPreview
+	if preview != nil {
+		preview.cancel()
+	}
 	s.healthRecoveryMu.Unlock()
 	if batch != nil {
 		<-batch.done
 	}
+	if preview != nil {
+		<-preview.done
+	}
 }
 
-func (s *Smart) checkStaleAlternatives(metadata *C.Metadata, batch *smartRecoveryBatch) {
-	expected, err := utils.NewUnsignedRanges[uint16](s.expectedStatus)
-	if err != nil || s.selected.Load() != "" {
-		return
-	}
+func (s *Smart) staleRecoveryMembers(metadata *C.Metadata, members []C.Proxy, failed string) []C.Proxy {
 	blocked := s.store.GetBlockedNodes(s.Name(), s.configName)
 	lookupTarget, extra := failLookupTargets(metadata, false)
 	failedNodes, targetBlocked := s.store.GetHostStatus(s.Name(), s.configName, lookupTarget, int(s.hostFailLimit.Load()), extra...)
 	now := time.Now()
 	var cohort []C.Proxy
-	for _, p := range s.GetProxies(false) {
+	for _, p := range members {
 		name := p.Name()
-		if name == batch.failed || blocked[name] || (failedNodes[name] != 0 && (!targetBlocked || failedNodes[name] == 1)) ||
+		if name == failed || blocked[name] || (failedNodes[name] != 0 && (!targetBlocked || failedNodes[name] == 1)) ||
 			s.exitWatch.Defer(metadata.WildcardTarget, name, now, smart.ProbeTimeout) {
 			continue
 		}
 		if p.AliveForTestUrl(s.testUrl) {
-			return
+			return nil
 		}
 		cohort = append(cohort, p)
 	}
-	if len(cohort) == 0 || s.ctx.Err() != nil || s.selected.Load() != "" {
+	return cohort
+}
+
+func (s *Smart) checkStaleAlternatives(metadata *C.Metadata, batch *smartRecoveryBatch) {
+	if batch.previousPreview != nil {
+		select {
+		case <-batch.previousPreview:
+		case <-s.ctx.Done():
+			return
+		}
+	}
+	expected, err := utils.NewUnsignedRanges[uint16](s.expectedStatus)
+	if err != nil || s.ctx.Err() != nil || s.selected.Load() != "" {
 		return
 	}
+	members := s.GetProxies(false)
+	cohort := s.staleRecoveryMembers(metadata, members, batch.failed)
+	if len(cohort) == 0 {
+		return
+	}
+	s.healthRecoveryMu.Lock()
+	batch.members = members
 	cohort = selectRecoveryCohort(cohort, &s.healthRecoveryCursor)
+	batch.episode.batches++
+	batch.previewAt = batch.episode.batches&(batch.episode.batches+1) == 0
+	s.healthRecoveryMu.Unlock()
 	ctx, cancel := context.WithTimeout(s.ctx, time.Duration(s.testTimeout)*time.Millisecond)
 	defer cancel()
 	var wg sync.WaitGroup
@@ -204,6 +248,15 @@ func (s *Smart) checkStaleAlternatives(metadata *C.Metadata, batch *smartRecover
 		}()
 	}
 	wg.Wait()
+	s.healthRecoveryMu.Lock()
+	defer s.healthRecoveryMu.Unlock()
+	if batch.previewAt && s.recoveryEpisode == batch.episode && ctx.Err() == nil {
+		select {
+		case <-batch.recovered:
+		default:
+			batch.episode.pending = batch
+		}
+	}
 }
 
 func selectRecoveryCohort(all []C.Proxy, cursors *[maxSelected]int) []C.Proxy {
@@ -251,9 +304,13 @@ func (s *Smart) dialWhileRecovering(ctx context.Context, metadata *C.Metadata, p
 	launch(primary, metadata.Clone())
 	pending := 1
 	recovered, done := batch.recovered, batch.done
+	var previewTimer *time.Timer
+	var previewTick <-chan time.Time
+	var previewDone <-chan struct{}
+	offers := make(chan smartRecoveryOffer)
 	var backup C.Proxy
 	var primaryError, backupError error
-	for pending != 0 || recovered != nil {
+	for pending != 0 || recovered != nil || previewTick != nil || previewDone != nil {
 		select {
 		case <-ctx.Done():
 			return smartRecoveryDial{err: ctx.Err()}, backup, backupError
@@ -277,6 +334,22 @@ func (s *Smart) dialWhileRecovering(ctx context.Context, metadata *C.Metadata, p
 			default:
 				recovered = nil
 			}
+			if deadline, ok := ctx.Deadline(); ok && s.hasPendingPreview(batch) {
+				midpoint := start.Add(deadline.Sub(start) / 2)
+				previewTimer = time.NewTimer(time.Until(midpoint))
+				defer previewTimer.Stop()
+				previewTick = previewTimer.C
+			}
+		case <-previewTick:
+			previewTick = nil
+			previewDone = s.startRecoveryPreview(child, metadata, batch, offers)
+		case <-previewDone:
+			previewDone = nil
+		case offer := <-offers:
+			if s.acceptRecoveryPreview(ctx, metadata, batch, offer) {
+				return offer.result, backup, backupError
+			}
+			_ = offer.result.conn.Close()
 		case <-recovered:
 			recovered, done = nil, nil
 			if s.selected.Load() != "" || s.ctx.Err() != nil || ctx.Err() != nil {

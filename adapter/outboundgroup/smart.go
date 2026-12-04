@@ -142,6 +142,8 @@ type Smart struct {
 	healthRecoveryBatch  atomic.Pointer[smartRecoveryBatch]
 	healthRecoveryMu     sync.Mutex
 	healthRecoverySince  time.Time
+	recoveryEpisode      *smartRecoveryEpisode
+	recoveryPreview      *smartRecoveryPreview
 	recoveredExit        atomic.Pointer[smartRecoveredExit]
 	lossSampler          *tcpstats.LossSampler
 
@@ -282,8 +284,11 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 		ctxDial, cancel := context.WithTimeout(ctx, timeout)
 		var result smartRecoveryDial
 		start := time.Now()
-		probe := s.healthRecoveryBatch.Load()
-		if !fixed && i == 0 && len(proxies) == 1 && probe != nil && probe.matches(s.floodKey(metadata), batch[0].Name()) {
+		var probe *smartRecoveryBatch
+		if !fixed && i == 0 && len(proxies) == 1 {
+			probe = s.recoveryBatchForDial(s.floodKey(metadata), batch[0].Name())
+		}
+		if probe != nil {
 			result, recoveryAttempt, recoveryErr = s.dialWhileRecovering(ctxDial, metadata, batch[0], start, probe)
 		} else {
 			result.proxy, result.conn, result.elapsed, result.err = s.ParallelDialContext(ctxDial, batch, metadata, start, s.singleDialContext)
@@ -297,6 +302,9 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 		if err == nil {
 			if !keepPin {
 				s.adoptUnwrapWinner(metadata, p)
+			}
+			if !fixed {
+				s.finishRecoveryEpisode(s.floodKey(metadata), dialStarted)
 			}
 			if s.suppressStats.Load() && !pinned {
 				s.floodRetries.clear(s.floodKey(metadata))
