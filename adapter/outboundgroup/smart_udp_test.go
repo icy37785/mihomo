@@ -31,7 +31,7 @@ type smartUDPTestConn struct{ C.PacketConn }
 func (smartUDPTestConn) AppendToChains(C.ProxyAdapter) {}
 func (smartUDPTestConn) Close() error                  { return nil }
 
-func smartUDPTestGroup(t *testing.T, proxies ...C.Proxy) *Smart {
+func smartUDPTestGroup(t testing.TB, proxies ...C.Proxy) *Smart {
 	t.Helper()
 	smart.InitCache()
 	store := &smart.Store{}

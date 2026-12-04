@@ -25,6 +25,11 @@ type Http struct {
 	option    *HttpOption
 }
 
+// HTTPConnectServerError reports a 5xx response to CONNECT from an HTTP proxy.
+type HTTPConnectServerError struct{ Status string }
+
+func (e *HTTPConnectServerError) Error() string { return e.Status }
+
 type HttpOption struct {
 	BasicOption
 	Name           string            `proxy:"name"`
@@ -142,6 +147,9 @@ func (h *Http) shakeHandContext(ctx context.Context, c net.Conn, br *bufio.Reade
 	}
 
 	if resp.StatusCode >= http.StatusInternalServerError {
+		if resp.StatusCode < 600 {
+			return &HTTPConnectServerError{Status: resp.Status}
+		}
 		return errors.New(resp.Status)
 	}
 

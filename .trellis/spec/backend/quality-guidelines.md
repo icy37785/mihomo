@@ -95,6 +95,7 @@ If Go tests fail because the sandbox cannot write the Go build cache, rerun the 
 - Local build artifacts such as a root-level `mihomo` executable must not be committed.
 - Prefer merge commits over rebasing `Alpha`, because `Alpha` is a shared/release branch and merge commits preserve which upstream fork supplied the change.
 - For selective ports, record accepted, superseded, reverted, and rejected commits in the upstream review rather than merging the entire fork to mark it synchronized.
+- In Smart TCP, a dial failure may invalidate only the cache instance that selection observed. A request canceled before delivery must preserve that instance. Use a test that replaces the cache entry with a same-name node to verify the identity check.
 
 ### 4. Validation & Error Matrix
 | Condition | Required response |

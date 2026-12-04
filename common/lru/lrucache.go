@@ -233,6 +233,16 @@ func (c *LruCache[K, V]) Delete(key K) {
 	c.delete(key)
 }
 
+// DeleteIf removes the entry only if match accepts its current value.
+func (c *LruCache[K, V]) DeleteIf(key K, match func(V) bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if el, ok := c.cache[key]; ok && match(el.Value.value) {
+		c.deleteElement(el)
+	}
+}
+
 func (c *LruCache[K, V]) delete(key K) {
 	if le, ok := c.cache[key]; ok {
 		c.deleteElement(le)

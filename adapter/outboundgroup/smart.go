@@ -122,6 +122,8 @@ type Smart struct {
 	tolerance      uint16
 
 	freshNodesGroup singleflight.Group[nodeResult]
+	memberIndexMu   sync.Mutex
+	memberIndex     atomic.Pointer[smartMemberIndex]
 
 	ruleCountCache    xsync.Map[string, int]
 	geoSiteCountCache xsync.Map[string, int]
@@ -132,9 +134,13 @@ type Smart struct {
 	suppressStats atomic.Bool
 	suppressCount atomic.Int64
 	suppressLast  atomic.Int64
+	floodRetries  smartFloodRetries
 
-	probeThrottle smart.ProbeThrottle
-	lossSampler   *tcpstats.LossSampler
+	probeThrottle        smart.ProbeThrottle
+	healthRecovery       atomic.Bool
+	healthRecoveryCursor uint64
+	recoveredExit        atomic.Pointer[smartRecoveredExit]
+	lossSampler          *tcpstats.LossSampler
 
 	exitWatch *smart.ExitWatcher
 }
@@ -237,10 +243,23 @@ func (s *Smart) GetConfigFilename() string {
 }
 
 func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
-	getBatch := func(proxies []C.Proxy, i int, pinned bool) ([]C.Proxy, time.Duration) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	proxies, pinned, keepPin, cached := s.selectCandidates(metadata, s.GetProxies(true), true)
+	fixed := pinned && len(cached) == 0
+	if !pinned {
+		s.preferRecoveredExit(metadata, proxies)
+	}
+	var attempted []C.Proxy
+	var finalErr error
+	var groupErr error
+	allConnectErrors := true
+
+	for i := 0; i < maxRetries && ctx.Err() == nil; i++ {
 		begin, end := smartDialBatchBounds(len(proxies), i, pinned)
 		if begin == end {
-			return nil, 0
+			break
 		}
 
 		batch := proxies[begin:end]
@@ -251,46 +270,60 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 			}
 		}
 
-		return batch, timeout
+		if err := ctx.Err(); err != nil {
+			break
+		}
+		ctxDial, cancel := context.WithTimeout(ctx, timeout)
+		p, c, connectTime, err := s.ParallelDialContext(ctxDial, batch, metadata, time.Now(), s.singleDialContext)
+		cancel()
+		if err == nil {
+			if !keepPin {
+				s.adoptUnwrapWinner(metadata, p)
+			}
+			if s.suppressStats.Load() && !pinned {
+				s.floodRetries.clear(s.floodKey(metadata))
+			}
+			s.onDialSuccess()
+			return s.WrapConnWithMetric(c, p, metadata, connectTime), nil
+		}
+		if tunnel.ShouldStopRetry(err) || errors.Is(err, context.Canceled) {
+			return nil, err
+		}
+		attempted = proxies[:end]
+		finalErr = err
+		if !isSmartDeadline(err) {
+			groupErr = err
+		}
+		allConnectErrors = allConnectErrors && onlyHTTPConnectServerErrors(err)
 	}
 
-	tryDial := func(proxies []C.Proxy, pinned bool, keepPin bool) (C.Conn, error) {
-		var finalErr error
-		for i := 0; i < maxRetries; i++ {
-			batch, timeout := getBatch(proxies, i, pinned)
-			if len(batch) == 0 {
-				break
-			}
-
-			ctxDial, cancel := context.WithTimeout(ctx, timeout)
-			start := time.Now()
-			p, c, connectTime, err := s.ParallelDialContext(ctxDial, batch, metadata, start, s.singleDialContext)
-			cancel()
-
-			if err != nil {
-				if tunnel.ShouldStopRetry(err) {
-					return nil, err
-				}
-				finalErr = err
-			} else {
-				if !keepPin {
-					s.adoptUnwrapWinner(metadata, p)
-				}
-				s.onDialSuccess()
-				return s.WrapConnWithMetric(c, p, metadata, connectTime), nil
+	if err := ctx.Err(); errors.Is(err, context.Canceled) || (err != nil && len(attempted) == 0) {
+		return nil, err
+	}
+	if len(attempted) == 0 {
+		return nil, C.ErrNotSupport
+	}
+	s.store.InvalidateUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata), cached)
+	if !pinned && s.suppressStats.Load() {
+		s.floodRetries.record(s.floodKey(metadata), attempted)
+	}
+	if !fixed && len(proxies) == 1 && isSmartDeadline(finalErr) {
+		s.recheckStaleAlternatives(metadata, proxies[0].Name())
+	}
+	if ctx.Err() == nil && groupErr != nil {
+		check := s.healthCheck
+		if allConnectErrors {
+			check = func() {
+				s.healthCheckUnless(func() bool { return s.dialCohortHealthy(attempted) || s.ctx.Err() != nil })
 			}
 		}
-
-		s.store.DeleteUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata))
-
-		s.groupDialFailed(proxies, finalErr)
-
-		return nil, finalErr
+		s.groupDialFailed(attempted, groupErr, check)
 	}
+	return nil, finalErr
+}
 
-	proxies, pinned, keepPin := s.selectProxies(metadata, s.GetProxies(true))
-
-	return tryDial(proxies, pinned, keepPin)
+func isSmartDeadline(err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded)
 }
 
 func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (pc C.PacketConn, err error) {
@@ -369,7 +402,7 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 	s.store.DeleteUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata))
 
 	if dialErr != nil {
-		s.groupDialFailed(proxies, dialErr)
+		s.groupDialFailed(proxies, dialErr, s.healthCheck)
 	}
 
 	return nil, finalErr
@@ -442,7 +475,7 @@ func (s *Smart) singleDialContext(ctx context.Context, proxy C.Proxy, metadata *
 		if tunnel.ShouldStopRetry(err) {
 			return nil, connectTime, err
 		}
-		if !errors.Is(err, context.Canceled) && ctx.Err() == nil {
+		if !errors.Is(err, context.Canceled) && !isSmartDeadline(err) && ctx.Err() == nil {
 			// metadata may be re-written by a later retry's selectProxies.
 			go s.recordConnectionStats(metadata.Clone(), proxy, connectTime, 0, 0, 0, 0, 0, 0, nil, nil, err)
 		}
@@ -466,8 +499,8 @@ func (s *Smart) dialTimeout(metadata *C.Metadata, proxy C.Proxy, max time.Durati
 	return timeout
 }
 
-func (s *Smart) groupDialFailed(proxies []C.Proxy, err error) {
-	if errors.Is(err, context.Canceled) {
+func (s *Smart) groupDialFailed(proxies []C.Proxy, err error, check func()) {
+	if err == nil || errors.Is(err, context.Canceled) {
 		return
 	}
 	for _, p := range proxies {
@@ -475,7 +508,7 @@ func (s *Smart) groupDialFailed(proxies []C.Proxy, err error) {
 		if t == C.Direct || t == C.Compatible || t == C.Reject || t == C.Pass || t == C.RejectDrop {
 			continue
 		}
-		s.onDialFailed(t, err, s.healthCheck)
+		s.onDialFailed(t, err, check)
 		return
 	}
 }
@@ -719,7 +752,7 @@ func (s *Smart) Proxies() []C.Proxy {
 	return s.GetProxies(false)
 }
 
-func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names []string, weights []float64, all []C.Proxy, minCount int, isUDP bool) ([]C.Proxy, bool) {
+func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names []string, weights []float64, all []C.Proxy, minCount int, isUDP bool, retry *smartFloodAttempts) ([]C.Proxy, bool) {
 	blockedNodes := s.store.GetBlockedNodes(s.Name(), s.configName)
 	lookupTarget, extraTargets := failLookupTargets(metadata, isUDP)
 	wtFailNodes, wtBlocked := s.store.GetHostStatus(s.Name(), s.configName, lookupTarget, int(s.hostFailLimit.Load()), extraTargets...)
@@ -734,9 +767,15 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 	var proxiesByName []C.Proxy
 	if len(names) > 0 {
 		proxiesByName = make([]C.Proxy, len(names))
-		for _, p := range all {
-			if idx, ok := nameIndex[p.Name()]; ok {
-				proxiesByName[idx] = p
+		if members := s.indexMembers(all); members != nil {
+			for name, idx := range nameIndex {
+				proxiesByName[idx] = members.byName[name]
+			}
+		} else {
+			for _, p := range all {
+				if idx, ok := nameIndex[p.Name()]; ok {
+					proxiesByName[idx] = p
+				}
 			}
 		}
 	}
@@ -781,7 +820,7 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 		return selected, softSkipped
 	}
 
-	if len(selected) >= minCount {
+	if len(selected) >= minCount && retry == nil {
 		return selected[:minCount], softSkipped
 	}
 
@@ -839,8 +878,8 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 		return a.index < b.index
 	}
 
-	filtered := make([]keyedProxy, 0, len(all))
-	for _, kp := range ranked {
+	filtered := make([]int, 0, len(ranked))
+	for i, kp := range ranked {
 		name := kp.proxy.Name()
 		if _, isCandidate := nameIndex[name]; isCandidate {
 			continue
@@ -859,14 +898,14 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 		if s.exitWatch.Defer(wildcardTarget, name, now, smart.ProbeTimeout) {
 			continue
 		}
-		filtered = append(filtered, kp)
+		filtered = append(filtered, i)
 	}
 
-	sort.SliceStable(filtered, func(i, j int) bool { return less(filtered[i].key, filtered[j].key) })
+	sort.SliceStable(filtered, func(i, j int) bool { return less(ranked[filtered[i]].key, ranked[filtered[j]].key) })
 
-	for _, kp := range filtered {
-		selected = append(selected, kp.proxy)
-		if len(selected) >= minCount {
+	for _, i := range filtered {
+		selected = append(selected, ranked[i].proxy)
+		if len(selected) >= minCount && retry == nil {
 			break
 		}
 	}
@@ -888,7 +927,7 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 				!s.exitWatch.Defer(wildcardTarget, p.Name(), now, smart.ProbeTimeout) {
 				selected = append(selected, p)
 			}
-			if len(selected) >= minCount {
+			if len(selected) >= minCount && retry == nil {
 				break
 			}
 		}
@@ -899,7 +938,7 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 				if p.AliveForTestUrl(s.testUrl) && !s.exitWatch.Defer(wildcardTarget, p.Name(), now, smart.ProbeTimeout) {
 					selected = append(selected, p)
 				}
-				if len(selected) >= minCount {
+				if len(selected) >= minCount && retry == nil {
 					break
 				}
 			}
@@ -912,7 +951,7 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 					continue
 				}
 				selected = append(selected, p)
-				if len(selected) >= minCount {
+				if len(selected) >= minCount && retry == nil {
 					break
 				}
 			}
@@ -940,6 +979,11 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 // one node: a pinned target is dialed node by node, an unpinned one may race on its
 // first dial, which is the only moment a key can show more than one exit.
 func (s *Smart) selectProxies(metadata *C.Metadata, proxies []C.Proxy) ([]C.Proxy, bool, bool) {
+	selected, pinned, keepPin, _ := s.selectCandidates(metadata, proxies, false)
+	return selected, pinned, keepPin
+}
+
+func (s *Smart) selectCandidates(metadata *C.Metadata, proxies []C.Proxy, exploreFlood bool) ([]C.Proxy, bool, bool, []string) {
 	asnNumber := s.getASNCode(metadata)
 	dstIP := ""
 	if metadata.Host == "" {
@@ -969,7 +1013,7 @@ func (s *Smart) selectProxies(metadata *C.Metadata, proxies []C.Proxy) ([]C.Prox
 	if selected := s.selected.Load(); selected != "" {
 		for _, p := range proxies {
 			if p.Name() == selected {
-				return []C.Proxy{p}, true, false
+				return []C.Proxy{p}, true, false, nil
 			}
 		}
 	}
@@ -1037,6 +1081,10 @@ func (s *Smart) selectProxies(metadata *C.Metadata, proxies []C.Proxy) ([]C.Prox
 
 	isUDP := metadata.NetWork == C.UDP
 	resultNames, resultWeights, pinned := trySelector(isUDP)
+	var cached []string
+	if pinned {
+		cached = resultNames
+	}
 
 	// a pin that cannot serve this network leaves it to the other one, so the candidates are
 	// taken per network instead; the winner of this dial still replaces the pin
@@ -1047,8 +1095,18 @@ func (s *Smart) selectProxies(metadata *C.Metadata, proxies []C.Proxy) ([]C.Prox
 		pinned = false
 	}
 
-	filtered, softSkipped := s.filterProxies(metadata, wildcardTarget, resultNames, resultWeights, proxies, maxSelected, isUDP)
-	return filtered, pinned, pinned && softSkipped
+	var retry *smartFloodAttempts
+	if exploreFlood && !pinned && !isUDP && s.suppressStats.Load() {
+		retry = s.floodRetries.lookup(s.floodKey(metadata))
+	}
+	filtered, softSkipped := s.filterProxies(metadata, wildcardTarget, resultNames, resultWeights, proxies, maxSelected, isUDP, retry)
+	if retry != nil {
+		filtered = retry.preferUntried(filtered)
+		if len(filtered) > maxSelected {
+			filtered = filtered[:maxSelected]
+		}
+	}
+	return filtered, pinned, pinned && softSkipped, cached
 }
 
 func (s *Smart) getPriorityFactor(proxyName string) float64 {

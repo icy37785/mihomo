@@ -316,9 +316,22 @@ func (gb *GroupBase) onDialFailed(adapterType C.AdapterType, err error, fn func(
 }
 
 func (gb *GroupBase) healthCheck() {
+	gb.healthCheckUnless(nil)
+}
+
+func (gb *GroupBase) healthCheckUnless(skip func() bool) {
 	// CAS so that only one goroutine actually runs the health check even when
 	// several onDialFailed goroutines trip it at the same time.
 	if !gb.failedTesting.CompareAndSwap(false, true) {
+		return
+	}
+	defer func() {
+		gb.failedTestMux.Lock()
+		gb.failedTimes = 0
+		gb.failedTesting.Store(false)
+		gb.failedTestMux.Unlock()
+	}()
+	if skip != nil && skip() {
 		return
 	}
 
@@ -333,11 +346,6 @@ func (gb *GroupBase) healthCheck() {
 	}
 
 	wg.Wait()
-
-	gb.failedTesting.Store(false)
-	gb.failedTestMux.Lock()
-	gb.failedTimes = 0
-	gb.failedTestMux.Unlock()
 }
 
 func (gb *GroupBase) onDialSuccess() {

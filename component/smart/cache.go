@@ -230,6 +230,16 @@ func (s *Store) DeleteUnwrapResult(group, config string, target string) {
 	unwrapCache.Delete(FormatDBKey(config, group, target))
 }
 
+// InvalidateUnwrapResult only removes the entry returned to this selection.
+func (s *Store) InvalidateUnwrapResult(group, config, target string, selected []string) {
+	if target == "" || len(selected) == 0 {
+		return
+	}
+	unwrapCache.DeleteIf(FormatDBKey(config, group, target), func(current UnwrapMap) bool {
+		return len(current.Proxies) != 0 && &current.Proxies[0] == &selected[0]
+	})
+}
+
 func (s *Store) UpdateBlockedNodesCache(group, config string, updates map[string]*NodeState) {
 	cacheKey := FormatDBKey(config, group)
 	blocked, _, _ := blockedNodesCache.GetWithExpire(cacheKey)
