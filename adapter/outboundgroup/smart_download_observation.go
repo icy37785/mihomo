@@ -1,0 +1,283 @@
+package outboundgroup
+
+import (
+	"encoding/json"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/metacubex/mihomo/common/lru"
+	"github.com/metacubex/mihomo/component/smart"
+	"github.com/metacubex/mihomo/component/smartexternal"
+	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/log"
+	"github.com/metacubex/mihomo/tunnel/statistic"
+)
+
+const (
+	smartDownloadWindow   = 3 * time.Second
+	smartDownloadReport   = 30 * time.Second
+	smartDownloadCooldown = 5 * time.Minute
+)
+
+type smartDownloadQuality struct {
+	start            time.Time
+	upload, download int64
+	reference        float64
+	slowWindows      int
+}
+
+func (q *smartDownloadQuality) observe(before, now time.Time, up, down int64) (reason string, rate, reference float64) {
+	if !now.After(before) {
+		return
+	}
+	if down <= 0 || now.Sub(before) > 2*smartDownloadWindow {
+		*q = smartDownloadQuality{}
+		return
+	}
+	if q.start.IsZero() {
+		q.start = before
+	}
+	q.upload += up
+	q.download += down
+	duration := now.Sub(q.start)
+	if duration < smartDownloadWindow {
+		return
+	}
+	up, down = q.upload, q.download
+	q.start, q.upload, q.download = now, 0, 0
+	if down <= up {
+		*q = smartDownloadQuality{}
+		return
+	}
+	rate = float64(down) / duration.Seconds()
+	reference = q.reference
+	if reference > 0 && rate < .75*reference {
+		q.slowWindows++
+		if q.slowWindows == 2 {
+			reason = "sustained-rate-drop"
+		}
+		return
+	}
+	q.slowWindows = 0
+	if rate < 16*1024 {
+		return "sustained-low-throughput", rate, reference
+	}
+	if rate > q.reference {
+		q.reference = rate
+	}
+	return
+}
+
+type smartDownloadObserver struct {
+	group                                      *Smart
+	proxy                                      C.Proxy
+	winner                                     []string
+	mu                                         sync.Mutex
+	closed                                     bool
+	last, reportAt                             time.Time
+	upload, download, reportedUp, reportedDown int64
+	quality                                    smartDownloadQuality
+	low                                        bool
+}
+
+type smartDownloadConn struct {
+	C.Conn
+	observer *smartDownloadObserver
+}
+
+func (c *smartDownloadConn) Upstream() any           { return c.Conn }
+func (c *smartDownloadConn) ReaderReplaceable() bool { return true }
+func (c *smartDownloadConn) WriterReplaceable() bool { return true }
+func (c *smartDownloadConn) ObserveTraffic(tracker statistic.Tracker, now time.Time, closed bool) {
+	c.observer.observe(tracker, now, closed)
+}
+
+type smartDownloadPacketConn struct {
+	C.PacketConn
+	observer *smartDownloadObserver
+}
+
+func (c *smartDownloadPacketConn) Upstream() any           { return c.PacketConn }
+func (c *smartDownloadPacketConn) ReaderReplaceable() bool { return true }
+func (c *smartDownloadPacketConn) WriterReplaceable() bool { return true }
+func (c *smartDownloadPacketConn) ObserveTraffic(tracker statistic.Tracker, now time.Time, closed bool) {
+	c.observer.observe(tracker, now, closed)
+}
+
+type smartDownloadEvent struct {
+	SchemaVersion int       `json:"schema_version"`
+	At            time.Time `json:"at"`
+	Event         string    `json:"event"`
+	FlowID        string    `json:"flow_id"`
+	Group         string    `json:"group"`
+	Node          string    `json:"node"`
+	Destination   string    `json:"destination"`
+	SourceIP      string    `json:"source_ip,omitempty"`
+	AddressFamily string    `json:"address_family"`
+	Network       string    `json:"network"`
+	Uploaded      int64     `json:"uploaded_bytes"`
+	Downloaded    int64     `json:"downloaded_bytes"`
+	Duration      string    `json:"duration"`
+	Rate          float64   `json:"download_bytes_per_second,omitempty"`
+	Reference     float64   `json:"reference_bytes_per_second,omitempty"`
+}
+
+func (o *smartDownloadObserver) observe(tracker statistic.Tracker, now time.Time, closed bool) {
+	info := tracker.Info()
+	o.mu.Lock()
+	if o.closed || (!o.last.IsZero() && !now.After(o.last) && !closed) {
+		o.mu.Unlock()
+		return
+	}
+	if o.last.IsZero() {
+		o.last, o.reportAt = info.Start, info.Start
+	}
+	if now.Before(o.last) {
+		now = o.last
+	}
+	o.closed = closed
+	up, down := info.UploadTotal.Load(), info.DownloadTotal.Load()
+	reason, rate, reference := o.quality.observe(o.last, now, up-o.upload, down-o.download)
+	if reason == "sustained-low-throughput" && o.low {
+		reason = ""
+	}
+	if reason == "sustained-low-throughput" {
+		o.low = true
+	} else if o.quality.start.IsZero() || rate >= 16*1024 {
+		o.low = false
+	}
+	host, source, family := smartexternal.TrafficScope(info.Metadata)
+	event := smartDownloadEvent{SchemaVersion: 1, At: now, FlowID: tracker.ID(), Group: o.group.Name(), Node: o.proxy.Name(),
+		Destination: host, SourceIP: source, AddressFamily: family, Network: info.Metadata.NetWork.String(),
+		Uploaded: up, Downloaded: down, Duration: now.Sub(info.Start).String()}
+	var window *smartDownloadEvent
+	if now.Sub(o.reportAt) >= smartDownloadReport {
+		if up != o.reportedUp || down != o.reportedDown {
+			sample := event
+			sample.Uploaded, sample.Downloaded = up-o.reportedUp, down-o.reportedDown
+			sample.Event, sample.Duration = "transfer_window", now.Sub(o.reportAt).String()
+			window = &sample
+		}
+		o.reportAt, o.reportedUp, o.reportedDown = now, up, down
+	}
+	o.last, o.upload, o.download = now, up, down
+	o.mu.Unlock()
+
+	if statistic.SmartTrafficObservationEnabled() {
+		if window != nil {
+			logSmartDownloadEvent(*window)
+		}
+		if closed {
+			event.Event = "transfer_closed"
+			logSmartDownloadEvent(event)
+		} else if reason != "" {
+			event.Event, event.Rate, event.Reference = reason, rate, reference
+			logSmartDownloadEvent(event)
+		}
+	}
+	if !closed && reason == "sustained-rate-drop" {
+		o.group.handleDownloadDegradation(tracker, o.proxy, o.winner, host, source, family, now)
+	}
+}
+
+func logSmartDownloadEvent(event smartDownloadEvent) {
+	data, err := json.Marshal(event)
+	if err != nil {
+		log.Warnln("[SmartThroughput] encode observation: %v", err)
+		return
+	}
+	log.Debugln("[SmartThroughput] %s", data)
+}
+
+type smartDownloadKey struct {
+	host, family string
+	port         uint16
+	proxy        string
+}
+
+func smartDownloadHost(host string) bool {
+	return host == "googlevideo.com" || strings.HasSuffix(host, ".googlevideo.com") ||
+		host == "hls.ttvnw.net" || strings.HasSuffix(host, ".hls.ttvnw.net")
+}
+
+func (s *Smart) downloadCandidates(metadata *C.Metadata, members []C.Proxy) []C.Proxy {
+	if s.downloadCooldown == nil || metadata.NetWork != C.TCP || metadata.Type == C.INNER {
+		return members
+	}
+	host, _, family := smartexternal.TrafficScope(metadata)
+	if !smartDownloadHost(host) {
+		return members
+	}
+	var filtered []C.Proxy
+	for i, p := range members {
+		if _, cooling := s.downloadCooldown.Get(smartDownloadKey{host, family, metadata.DstPort, p.Name()}); cooling {
+			if filtered == nil {
+				filtered = append(make([]C.Proxy, 0, len(members)), members[:i]...)
+			}
+			continue
+		}
+		if filtered != nil {
+			filtered = append(filtered, p)
+		}
+	}
+	if filtered == nil || len(s.eligibleMembers(metadata, filtered, false)) == 0 {
+		return members
+	}
+	return filtered
+}
+
+func newSmartDownloadCooldown() *lru.LruCache[smartDownloadKey, struct{}] {
+	return lru.New(lru.WithAge[smartDownloadKey, struct{}](int64(smartDownloadCooldown/time.Second)),
+		lru.WithSize[smartDownloadKey, struct{}](smart.MinTargetsLimit))
+}
+
+func (s *Smart) handleDownloadDegradation(tracker statistic.Tracker, proxy C.Proxy, winner []string, host, source, family string, now time.Time) {
+	info := tracker.Info()
+	m := info.Metadata
+	if m.NetWork != C.TCP || !smartDownloadHost(host) || s.selected.Load() != "" || s.ctx.Err() != nil {
+		return
+	}
+	identity := smartexternal.Default.Identity()
+	if m.ObservationConfigurationID == "" || m.ObservationConfigurationID != identity.ConfigurationID {
+		return
+	}
+	smartexternal.Default.Revoke(identity, smartexternal.Revocation{SourceIP: source, Destination: host,
+		AddressFamily: family, Network: "tcp", Group: s.Name(), Node: proxy.Name(), Chains: info.Chain,
+		At: now, Until: now.Add(smartDownloadCooldown), FlowID: tracker.ID(), Reason: "confirmed_download_degradation"})
+	if s.downloadCooldown == nil {
+		return
+	}
+
+	s.tcpWinnerMu.Lock()
+	if s.selected.Load() != "" {
+		s.tcpWinnerMu.Unlock()
+		return
+	}
+	members := s.GetProxies(false)
+	if member := s.indexMembers(members); member != nil && member.byName[proxy.Name()] == nil {
+		s.tcpWinnerMu.Unlock()
+		return
+	}
+	available := s.eligibleMembers(m, members, false)
+	key := smartDownloadKey{host, family, m.DstPort, proxy.Name()}
+	hasAlternative := false
+	for name := range available {
+		_, cooling := s.downloadCooldown.Get(smartDownloadKey{host, family, m.DstPort, name})
+		if name != proxy.Name() && !cooling && !s.exitWatch.Suspected(m.WildcardTarget, name) {
+			hasAlternative = true
+			break
+		}
+	}
+	if hasAlternative {
+		s.downloadCooldown.Set(key, struct{}{})
+		s.store.InvalidateUnwrapResult(s.Name(), s.configName, s.unwrapKey(m), winner)
+	}
+	s.tcpWinnerMu.Unlock()
+	if hasAlternative {
+		info.MarkDownloadDegraded()
+		if err := tracker.Close(); err != nil {
+			log.Debugln("[Smart] Close degraded download %s: %v", tracker.ID(), err)
+		}
+	}
+}

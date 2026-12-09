@@ -15,16 +15,16 @@ type smartPrioritySelection struct {
 	eligible map[string]C.Proxy
 }
 
-func (s *Smart) eligibleTCPMembers(metadata *C.Metadata, members []C.Proxy) map[string]C.Proxy {
+func (s *Smart) eligibleMembers(metadata *C.Metadata, members []C.Proxy, udp bool) map[string]C.Proxy {
 	blocked := s.store.GetBlockedNodes(s.Name(), s.configName)
-	target, extra := failLookupTargets(metadata, false)
+	target, extra := failLookupTargets(metadata, udp)
 	failed, targetBlocked := s.store.GetHostStatus(s.Name(), s.configName, target, int(s.hostFailLimit.Load()), extra...)
 	now := time.Now()
 	eligible := make(map[string]C.Proxy, len(members))
 	for _, p := range members {
 		name := p.Name()
 		delete(eligible, name)
-		if blocked[name] || (failed[name] != 0 && (!targetBlocked || failed[name] == 1)) ||
+		if (udp && !p.SupportUDP()) || blocked[name] || (failed[name] != 0 && (!targetBlocked || failed[name] == 1)) ||
 			!p.AliveForTestUrl(s.testUrl) || s.exitWatch.Defer(metadata.WildcardTarget, name, now, smart.ProbeTimeout) {
 			continue
 		}
@@ -50,7 +50,7 @@ func (s *Smart) checkTCPPriority(metadata *C.Metadata, members []C.Proxy, entry 
 			continue
 		}
 		if selection.eligible == nil {
-			selection.eligible = s.eligibleTCPMembers(metadata, members)
+			selection.eligible = s.eligibleMembers(metadata, members, false)
 		}
 		p = selection.eligible[name]
 		if p == nil {
@@ -135,22 +135,22 @@ func (s *Smart) priorityDialStages(proxies []C.Proxy) []smartTCPDialStage {
 	return stages
 }
 
-func (s *Smart) adoptTCPWinner(ctx context.Context, metadata *C.Metadata, p C.Proxy, cached []string, members []C.Proxy, priority smartPrioritySelection, fixed bool) {
+func (s *Smart) adoptTCPWinner(ctx context.Context, metadata *C.Metadata, p C.Proxy, cached []string, members []C.Proxy, priority smartPrioritySelection, fixed bool) []string {
 	name := p.Name()
 	s.tcpWinnerMu.Lock()
 	defer s.tcpWinnerMu.Unlock()
 	selected := s.selected.Load()
 	if ctx.Err() != nil || (fixed && selected != name) || (!fixed && selected != "") {
-		return
+		return nil
 	}
 	if !sameRecoveryMembers(s.GetProxies(false), members) {
-		return
+		return nil
 	}
 	key := s.unwrapKey(metadata)
 	current, expired := s.store.GetUnwrapEntry(s.Name(), s.configName, key)
 	if len(cached) != 0 && len(current.Proxies) != 0 && &cached[0] == &current.Proxies[0] && cached[0] == name && !priority.reselect &&
 		(len(s.policyPriority) == 0 || fixed || !current.SelectedAt.IsZero()) && !expired {
-		return
+		return current.Proxies
 	}
 	var higher map[string]struct{}
 	var at time.Time
@@ -158,7 +158,7 @@ func (s *Smart) adoptTCPWinner(ctx context.Context, metadata *C.Metadata, p C.Pr
 		at = time.Now()
 		eligible := priority.eligible
 		if eligible == nil {
-			eligible = s.eligibleTCPMembers(metadata, members)
+			eligible = s.eligibleMembers(metadata, members, false)
 		}
 		higher = make(map[string]struct{})
 		factor := s.getPriorityFactor(name)
@@ -168,7 +168,9 @@ func (s *Smart) adoptTCPWinner(ctx context.Context, metadata *C.Metadata, p C.Pr
 			}
 		}
 	}
-	if s.store.CommitTCPWinner(s.Name(), s.configName, key, cached, name, at, higher) {
+	winner := s.store.PublishTCPWinner(s.Name(), s.configName, key, cached, name, at, higher)
+	if winner != nil {
 		s.closeSameConnection(metadata, name, metadata.SmartTarget, false)
 	}
+	return winner
 }

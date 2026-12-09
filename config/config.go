@@ -125,9 +125,10 @@ type Cors struct {
 
 // Experimental config
 type Experimental struct {
-	QUICGoDisableGSO bool
-	QUICGoDisableECN bool
-	IP4PEnable       bool
+	SmartTrafficObservation bool
+	QUICGoDisableGSO        bool
+	QUICGoDisableECN        bool
+	IP4PEnable              bool
 }
 
 // IPTables config
@@ -362,10 +363,11 @@ type RawIPTables struct {
 }
 
 type RawExperimental struct {
-	Fingerprints     []string `yaml:"fingerprints" json:"fingerprints"`
-	QUICGoDisableGSO bool     `yaml:"quic-go-disable-gso" json:"quic-go-disable-gso"`
-	QUICGoDisableECN bool     `yaml:"quic-go-disable-ecn" json:"quic-go-disable-ecn"`
-	IP4PEnable       bool     `yaml:"dialer-ip4p-convert" json:"dialer-ip4p-convert"`
+	SmartTrafficObservation bool     `yaml:"smart-traffic-observation" json:"smart-traffic-observation"`
+	Fingerprints            []string `yaml:"fingerprints" json:"fingerprints"`
+	QUICGoDisableGSO        bool     `yaml:"quic-go-disable-gso" json:"quic-go-disable-gso"`
+	QUICGoDisableECN        bool     `yaml:"quic-go-disable-ecn" json:"quic-go-disable-ecn"`
+	IP4PEnable              bool     `yaml:"dialer-ip4p-convert" json:"dialer-ip4p-convert"`
 }
 
 type RawProfile struct {
@@ -853,9 +855,10 @@ func parseController(cfg *RawConfig) (*Controller, error) {
 
 func parseExperimental(cfg *RawConfig) (*Experimental, error) {
 	return &Experimental{
-		QUICGoDisableGSO: cfg.Experimental.QUICGoDisableGSO,
-		QUICGoDisableECN: cfg.Experimental.QUICGoDisableECN,
-		IP4PEnable:       cfg.Experimental.IP4PEnable,
+		SmartTrafficObservation: cfg.Experimental.SmartTrafficObservation,
+		QUICGoDisableGSO:        cfg.Experimental.QUICGoDisableGSO,
+		QUICGoDisableECN:        cfg.Experimental.QUICGoDisableECN,
+		IP4PEnable:              cfg.Experimental.IP4PEnable,
 	}, nil
 }
 

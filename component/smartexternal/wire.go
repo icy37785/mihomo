@@ -1,0 +1,115 @@
+// Package smartexternal defines the versioned external Smart reward contracts.
+package smartexternal
+
+import (
+	"math"
+	"time"
+
+	"golang.org/x/exp/slices"
+)
+
+const SchemaVersion = 1
+const Model = "positive_bandwidth_v2"
+const RelativeModel = "relative_bandwidth_v1"
+const HalfLife = 2 * time.Minute
+const Lifetime = 5 * time.Minute
+const Path = "/smart/external-rewards"
+
+type Identity struct {
+	RuntimeID       string `json:"runtime_id"`
+	ConfigurationID string `json:"configuration_id"`
+	CoreVersion     string `json:"core_version"`
+}
+
+type Entry struct {
+	ConfirmationFlow uint64    `json:"confirmation_flow,omitempty"`
+	ID               string    `json:"id"`
+	SourceIP         string    `json:"source_ip"`
+	Service          string    `json:"service"`
+	ServiceMapSHA256 string    `json:"service_map_sha256,omitempty"`
+	Network          string    `json:"network"`
+	AddressFamily    string    `json:"address_family"`
+	Chains           []string  `json:"chains"`
+	Hosts            []string  `json:"hosts"`
+	Points           float64   `json:"points_as_of"`
+	RawPoints        float64   `json:"raw_points"`
+	BurstRate        float64   `json:"burst_mb_per_second"`
+	SustainedRate    *float64  `json:"sustained_mb_per_second"`
+	EvidenceStart    time.Time `json:"evidence_start"`
+	EvidenceAt       time.Time `json:"evidence_at"`
+	ExpiresAt        time.Time `json:"expires_at"`
+	EventIDs         []string  `json:"event_ids"`
+}
+
+type Revocation struct {
+	Chains        []string  `json:"chains,omitempty"`
+	SourceIP      string    `json:"source_ip"`
+	AddressFamily string    `json:"address_family"`
+	Destination   string    `json:"destination"`
+	Network       string    `json:"network"`
+	Group         string    `json:"group"`
+	Node          string    `json:"node"`
+	At            time.Time `json:"at"`
+	Until         time.Time `json:"until"`
+	Reason        string    `json:"reason"`
+	FlowID        string    `json:"flow_id,omitempty"`
+}
+
+type Snapshot struct {
+	SchemaVersion int    `json:"schema_version"`
+	Model         string `json:"model"`
+	Mode          string `json:"mode"`
+	Identity
+	Revision     uint64    `json:"revision"`
+	BaseRevision uint64    `json:"base_revision"`
+	AsOf         time.Time `json:"as_of"`
+	Entries      []Entry   `json:"entries"`
+}
+
+type EvaluatedEntry struct {
+	Entry
+	EffectivePoints float64 `json:"effective_points"`
+	Eligibility     string  `json:"eligibility"`
+}
+
+type Status struct {
+	SnapshotMode  string `json:"snapshot_mode"`
+	SchemaVersion int    `json:"schema_version"`
+	Model         string `json:"model"`
+	Mode          string `json:"mode"`
+	Applied       bool   `json:"applied"`
+	Identity
+	Revision        uint64           `json:"revision"`
+	AsOf            time.Time        `json:"as_of"`
+	EvaluatedAt     time.Time        `json:"evaluated_at"`
+	Entries         []EvaluatedEntry `json:"entries"`
+	Revocations     []Revocation     `json:"revocations"`
+	SupportedModels []string         `json:"supported_models,omitempty"`
+	ObservedMatches uint64           `json:"observed_matches"`
+}
+
+func Effective(e Entry, asOf, now time.Time) float64 {
+	if now.Before(asOf) || !now.Before(e.ExpiresAt) {
+		return 0
+	}
+	return e.Points * math.Exp2(-now.Sub(asOf).Seconds()/HalfLife.Seconds())
+}
+
+// Invalidated matches only an exact known request scope. Earlier proof cannot
+// regain its bonus merely because a hold elapsed or a late reply arrived.
+func Invalidated(e Entry, r Revocation, now time.Time) bool {
+	return (len(r.Chains) == 0 || slices.Equal(e.Chains, r.Chains)) && e.SourceIP == r.SourceIP && e.Network == r.Network && e.AddressFamily == r.AddressFamily && slices.Contains(e.Hosts, r.Destination) && slices.Contains(e.Chains, r.Node) && slices.Contains(e.Chains, r.Group) && (e.EvidenceStart.Before(r.At) || now.Before(r.Until))
+}
+
+// SelectionComparison describes one decision using the candidates and cache
+// already inspected for this request. Rankings are pre-dial preferences.
+type SelectionComparison struct {
+	Trial                  bool   `json:"trial"`
+	CacheState             string `json:"cache_state"`
+	CachedNode             string `json:"cached_node,omitempty"`
+	UnweightedFirst        string `json:"unweighted_first"`
+	WeightedFirst          string `json:"weighted_first"`
+	RankChanged            bool   `json:"rank_changed"`
+	PreferredNode          string `json:"preferred_node"`
+	NativePreferenceChange string `json:"native_preference_change"`
+}

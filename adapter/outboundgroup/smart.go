@@ -22,6 +22,7 @@ import (
 
 	"github.com/metacubex/mihomo/common/atomic"
 	"github.com/metacubex/mihomo/common/callback"
+	"github.com/metacubex/mihomo/common/lru"
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/singleflight"
 	"github.com/metacubex/mihomo/common/xsync"
@@ -87,12 +88,14 @@ var (
 )
 
 type SmartOption struct {
-	PolicyPriority string  `group:"policy-priority,omitempty"`
-	UseLightGBM    bool    `group:"uselightgbm,omitempty"`
-	CollectData    bool    `group:"collectdata,omitempty"`
-	SampleRate     float64 `group:"sample-rate,omitempty"`
-	PreferASN      bool    `group:"prefer-asn,omitempty"`
-	Tolerance      uint16  `group:"tolerance,omitempty"`
+	ReconnectDownloadDegradation bool    `group:"reconnect-on-download-degradation,omitempty"`
+	PreserveActiveConnections    bool    `group:"preserve-active-connections,omitempty"`
+	PolicyPriority               string  `group:"policy-priority,omitempty"`
+	UseLightGBM                  bool    `group:"uselightgbm,omitempty"`
+	CollectData                  bool    `group:"collectdata,omitempty"`
+	SampleRate                   float64 `group:"sample-rate,omitempty"`
+	PreferASN                    bool    `group:"prefer-asn,omitempty"`
+	Tolerance                    uint16  `group:"tolerance,omitempty"`
 }
 
 type Smart struct {
@@ -103,12 +106,14 @@ type Smart struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	configName     string
-	selected       atomic.TypedValue[string]
-	testUrl        string
-	testUrlHost    string
-	expectedStatus string
-	disableUDP     bool
+	configName                string
+	selected                  atomic.TypedValue[string]
+	testUrl                   string
+	testUrlHost               string
+	expectedStatus            string
+	disableUDP                bool
+	preserveActiveConnections bool
+	downloadCooldown          *lru.LruCache[smartDownloadKey, struct{}]
 
 	dataCollector           *lightgbm.DataCollector
 	weightModel             *lightgbm.WeightModel
@@ -199,6 +204,9 @@ func NewSmart(option GroupCommonOption, smartOption SmartOption, emptyFallback C
 		option.URL = C.DefaultTestURL
 	}
 
+	if smartOption.ReconnectDownloadDegradation && !smartOption.PreserveActiveConnections {
+		return nil, errors.New("reconnect-on-download-degradation requires preserve-active-connections")
+	}
 	configFile := C.Path.Config()
 	configName := strings.TrimSuffix(filepath.Base(configFile), filepath.Ext(configFile))
 
@@ -216,18 +224,19 @@ func NewSmart(option GroupCommonOption, smartOption SmartOption, emptyFallback C
 			EmptyFallback:  emptyFallback,
 			Providers:      providers,
 		}),
-		testUrl:                 option.URL,
-		expectedStatus:          option.ExpectedStatus,
-		configName:              configName,
-		disableUDP:              option.DisableUDP,
-		policyPriority:          make([]priorityRule, 0),
-		sampleRate:              1,
-		useLightGBM:             smartOption.UseLightGBM,
-		collectData:             smartOption.CollectData,
-		preferASN:               smartOption.PreferASN,
-		tolerance:               smartOption.Tolerance,
-		priorityRecheckInterval: time.Duration(option.Interval) * time.Second,
-		lossSampler:             tcpstats.NewLossSampler(),
+		testUrl:                   option.URL,
+		expectedStatus:            option.ExpectedStatus,
+		configName:                configName,
+		disableUDP:                option.DisableUDP,
+		preserveActiveConnections: smartOption.PreserveActiveConnections,
+		policyPriority:            make([]priorityRule, 0),
+		sampleRate:                1,
+		useLightGBM:               smartOption.UseLightGBM,
+		collectData:               smartOption.CollectData,
+		preferASN:                 smartOption.PreferASN,
+		tolerance:                 smartOption.Tolerance,
+		priorityRecheckInterval:   time.Duration(option.Interval) * time.Second,
+		lossSampler:               tcpstats.NewLossSampler(),
 	}
 
 	s.hostFailLimit.Store(int32(s.maxFailedTimes))
@@ -241,6 +250,9 @@ func NewSmart(option GroupCommonOption, smartOption SmartOption, emptyFallback C
 		s.applyPolicyPriority(smartOption.PolicyPriority)
 	}
 
+	if smartOption.ReconnectDownloadDegradation {
+		s.downloadCooldown = newSmartDownloadCooldown()
+	}
 	s.InitSmart()
 
 	return s, nil
@@ -259,6 +271,36 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 	defer cancel()
 	members := s.GetProxies(true)
 	proxies, pinned, keepPin, cached, priority := s.selectCandidates(metadata, members, true)
+	var choice smartExternalChoice
+	if !priority.reselect {
+		choice = s.externalChoice(ctx, metadata, members, proxies, pinned && len(cached) != 0 && !keepPin)
+		if s.externalChoiceCurrent(choice, members) {
+			attempt, stop := externalAttemptContext(ctx)
+			conn, elapsed, err := s.singleDialContext(attempt, choice.proxy, metadata.Clone(), time.Now())
+			stop()
+			if err == nil && ctx.Err() == nil && s.externalChoiceCurrent(choice, members) &&
+				choice.matchesChain(conn, s.Name()) {
+				choice.record(conn, choice.proxy.Name(), s.Name(), choice.reason)
+				s.finishRecoveryEpisode(s.floodKey(metadata), dialStarted)
+				s.onDialSuccess()
+				return s.wrapTCPConn(conn, choice.proxy, metadata, elapsed, nil), nil
+			}
+			if conn != nil {
+				_ = conn.Close()
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if tunnel.ShouldStopRetry(err) {
+				return nil, err
+			}
+			choice.logRejected("TCP", err)
+			if current := s.GetProxies(false); !sameRecoveryMembers(current, members) || s.selected.Load() != "" {
+				members = current
+				proxies, pinned, keepPin, cached, priority = s.selectCandidates(metadata, members, true)
+			}
+		}
+	}
 	fixed := pinned && len(cached) == 0
 	if fixed {
 		cached, _ = s.store.GetUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata))
@@ -291,8 +333,9 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 			_ = outcome.conn.Close()
 			outcome.err = err
 		} else {
+			var winner []string
 			if !keepPin {
-				s.adoptTCPWinner(ctx, metadata, outcome.proxy, cached, members, priority, fixed)
+				winner = s.adoptTCPWinner(ctx, metadata, outcome.proxy, cached, members, priority, fixed)
 			}
 			if !fixed {
 				s.finishRecoveryEpisode(s.floodKey(metadata), dialStarted)
@@ -301,7 +344,8 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 				s.floodRetries.clear(s.floodKey(metadata))
 			}
 			s.onDialSuccess()
-			return s.WrapConnWithMetric(outcome.conn, outcome.proxy, metadata, outcome.elapsed), nil
+			choice.record(outcome.conn, outcome.proxy.Name(), s.Name(), "native")
+			return s.wrapTCPConn(outcome.conn, outcome.proxy, metadata, outcome.elapsed, winner), nil
 		}
 	}
 	if errors.Is(ctx.Err(), context.Canceled) {
@@ -349,12 +393,43 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	proxies, _, keepPin := s.selectProxies(metadata, s.GetProxies(true))
+	members := s.GetProxies(true)
+	proxies, pinned, keepPin := s.selectProxies(metadata, members)
 	if len(proxies) == 0 {
 		return nil, fmt.Errorf("smart group %q has no UDP candidate: %w", s.Name(), C.ErrNotSupport)
 	}
 	if !proxies[0].SupportUDP() {
 		return nil, fmt.Errorf("smart proxy %q does not support UDP: %w", proxies[0].Name(), C.ErrNotSupport)
+	}
+
+	choice := s.externalChoice(ctx, metadata, members, proxies, pinned && !keepPin)
+	if s.externalChoiceCurrent(choice, members) {
+		attempt, stop := externalAttemptContext(ctx)
+		start := time.Now()
+		pc, err := choice.proxy.ListenPacketContext(attempt, metadata.Clone())
+		stop()
+		if err == nil && pc != nil && ctx.Err() == nil && s.externalChoiceCurrent(choice, members) &&
+			choice.matchesChain(pc, s.Name()) {
+			choice.record(pc, choice.proxy.Name(), s.Name(), choice.reason)
+			s.onDialSuccess()
+			return s.WrapPacketConnWithMetric(pc, choice.proxy, metadata, time.Since(start).Milliseconds()), nil
+		}
+		if pc != nil {
+			_ = pc.Close()
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if tunnel.ShouldStopRetry(err) {
+			return nil, err
+		}
+		choice.logRejected("UDP", err)
+		if current := s.GetProxies(false); !sameRecoveryMembers(current, members) || s.selected.Load() != "" {
+			proxies, _, keepPin = s.selectProxies(metadata, current)
+			if len(proxies) == 0 || !proxies[0].SupportUDP() {
+				return nil, fmt.Errorf("smart group %q has no UDP candidate: %w", s.Name(), C.ErrNotSupport)
+			}
+		}
 	}
 
 	limit := len(proxies)
@@ -408,6 +483,7 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 				s.adoptUnwrapWinner(metadata, proxy)
 			}
 			s.onDialSuccess()
+			choice.record(pc, proxy.Name(), s.Name(), "native")
 			return s.WrapPacketConnWithMetric(pc, proxy, metadata, connectTime), nil
 		}
 
@@ -634,6 +710,10 @@ func (s *Smart) SupportUDP() bool {
 }
 
 func (s *Smart) WrapConnWithMetric(c C.Conn, proxy C.Proxy, metadata *C.Metadata, connectTime int64) C.Conn {
+	return s.wrapTCPConn(c, proxy, metadata, connectTime, nil)
+}
+
+func (s *Smart) wrapTCPConn(c C.Conn, proxy C.Proxy, metadata *C.Metadata, connectTime int64, winner []string) C.Conn {
 	s.exitWatch.EnsureLoaded(proxy.Name())
 	if region, asn := s.exitWatch.Label(metadata.WildcardTarget, proxy.Name()); region != "" || asn != "" {
 		metadata.ExitGeoIP = region
@@ -660,21 +740,35 @@ func (s *Smart) WrapConnWithMetric(c C.Conn, proxy C.Proxy, metadata *C.Metadata
 		}
 	}
 
-	if needHandshake {
+	var timing *smartConnectionTiming
+	if metadata.Type != C.INNER && statistic.SmartTrafficObservationEnabled() {
+		timing = newSmartConnectionTiming(s.Name(), proxy.Name(), metadata.SmartTarget, metadata.WildcardTarget, time.Duration(connectTime)*time.Millisecond, start)
+		timing.logEvent(smartTimingEvent{phase: "stream-ready"})
+		c = callback.NewFirstWriteCallBackConn(c, func(err error) {
+			timing.logEvent(timing.firstWriteEvent(time.Now(), err))
+		})
+	} else if needHandshake {
 		c = callback.NewFirstWriteCallBackConn(c, nil)
 	}
 
 	c = callback.NewFirstReadCallBackConn(c, func(err error) {
-		firstReadLatency.Store(time.Since(start).Milliseconds())
+		now := time.Now()
+		firstReadLatency.Store(now.Sub(start).Milliseconds())
+		if timing != nil {
+			timing.logEvent(timing.firstReadEvent(now, err))
+		}
 		if err != nil {
 			firstReadErr.Store(err)
 		}
 	})
 
+	if metadata.Type != C.INNER && (statistic.SmartTrafficObservationEnabled() || s.downloadCooldown != nil) {
+		c = &smartDownloadConn{Conn: c, observer: &smartDownloadObserver{group: s, proxy: proxy, winner: winner}}
+	}
 	return s.registerClosureMetricsCallback(
 		c, proxy, metadata, connectTime,
 		&firstReadLatency, &firstReadErr,
-		&observedReadErr, &observedWriteErr,
+		&observedReadErr, &observedWriteErr, timing,
 	)
 }
 
@@ -697,6 +791,10 @@ func (s *Smart) WrapPacketConnWithMetric(pc C.PacketConn, proxy C.Proxy, metadat
 		udpLatency.Store(latency)
 	})
 
+	if metadata.Type != C.INNER && statistic.SmartTrafficObservationEnabled() {
+		pc = observeSmartUDP(pc, metadata, s.Name(), proxy.Name(), logSmartUDPEvent)
+		pc = &smartDownloadPacketConn{PacketConn: pc, observer: &smartDownloadObserver{group: s, proxy: proxy}}
+	}
 	return s.registerPacketClosureMetricsCallback(pc, proxy, metadata, connectTime, &udpLatency, &observedReadErr, &observedWriteErr)
 }
 
@@ -1046,13 +1144,14 @@ func (s *Smart) selectCandidates(metadata *C.Metadata, proxies []C.Proxy, tcpDia
 	}
 
 	isUDP := metadata.NetWork == C.UDP
+	proxies = s.downloadCandidates(metadata, proxies)
 	key := smart.NetScopedTarget(metadata.SmartTarget, isUDP)
 	entry, expired := s.store.GetUnwrapEntry(s.Name(), s.configName, key)
 	var priority smartPrioritySelection
 	if tcpDial && !isUDP && len(s.policyPriority) > 0 {
 		priority = s.checkTCPPriority(metadata, proxies, entry)
 		if len(entry.Proxies) == 0 {
-			priority.eligible = s.eligibleTCPMembers(metadata, proxies)
+			priority.eligible = s.eligibleMembers(metadata, proxies, false)
 		}
 		if priority.reselect {
 			names, weights := s.freshCandidateNames(metadata.SmartTarget, false)
@@ -1062,6 +1161,10 @@ func (s *Smart) selectCandidates(metadata *C.Metadata, proxies []C.Proxy, tcpDia
 		}
 	}
 	pinned := len(entry.Proxies) != 0
+	if pinned && !isUDP && s.downloadCooldown != nil &&
+		!lo.ContainsBy(proxies, func(p C.Proxy) bool { return p.Name() == entry.Proxies[0] }) {
+		pinned = false
+	}
 	if expired && entry.SelectedAt.IsZero() && (isUDP || len(s.policyPriority) == 0) {
 		go s.refreshUnwrapCache(metadata.SmartTarget, isUDP)
 	}
@@ -1293,7 +1396,7 @@ func (s *Smart) recordSiteKey(metadata *C.Metadata, site string) {
 	if s.siteKeyCache.Size() >= siteKeyCacheLimit {
 		return
 	}
-	if _, recorded := s.siteKeyCache.LoadOrStore(site, true); recorded {
+	if _, recorded := s.siteKeyCache.LoadOrStore(site, true); recorded || s.preserveActiveConnections {
 		return
 	}
 
@@ -1776,7 +1879,7 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy,
 		connectTime, latency, uploadTotalMB, downloadTotalMB, maxUploadRateKB, maxDownloadRateKB, connectionDuration, ModelPredicted, lossRate, cumulLossRate)
 }
 
-func (s *Smart) registerClosureMetricsCallback(c C.Conn, proxy C.Proxy, metadata *C.Metadata, connectTime int64, firstReadLatency *atomic.Int64, firstReadErr *atomic.TypedValue[error], observedReadErr *atomic.TypedValue[error], observedWriteErr *atomic.TypedValue[error]) C.Conn {
+func (s *Smart) registerClosureMetricsCallback(c C.Conn, proxy C.Proxy, metadata *C.Metadata, connectTime int64, firstReadLatency *atomic.Int64, firstReadErr *atomic.TypedValue[error], observedReadErr *atomic.TypedValue[error], observedWriteErr *atomic.TypedValue[error], timing *smartConnectionTiming) C.Conn {
 	return callback.NewCloseCallbackConn(c, func() {
 		tracker := statistic.DefaultManager.Get(metadata.UUID)
 		if tracker != nil {
@@ -1794,6 +1897,10 @@ func (s *Smart) registerClosureMetricsCallback(c C.Conn, proxy C.Proxy, metadata
 				readErr = err
 			}
 			writeErr := observedWriteErr.Load()
+
+			if timing != nil {
+				timing.logClose(time.Now(), metadata.UUID, connectionDuration, uploadTotal, downloadTotal)
+			}
 
 			var tcpStats, windowStats *tcpstats.Stats
 			if trackerConn, ok := tracker.(net.Conn); ok {
@@ -1814,11 +1921,16 @@ func (s *Smart) registerClosureMetricsCallback(c C.Conn, proxy C.Proxy, metadata
 			}
 
 			// a connection the group closed on purpose is not a transfer failure
-			if metadata.SmartBlock == "degraded" {
+			recordMetadata := metadata
+			if info.DownloadDegraded() {
+				recordMetadata = metadata.Clone()
+				recordMetadata.SmartBlock = "degraded"
+			}
+			if recordMetadata.SmartBlock == "degraded" {
 				closeErr = nil
 			}
 
-			go s.recordConnectionStats(metadata, proxy, connectTime, latency, uploadTotal, downloadTotal, maxUploadRate, maxDownloadRate, connectionDuration, tcpStats, windowStats, closeErr)
+			go s.recordConnectionStats(recordMetadata, proxy, connectTime, latency, uploadTotal, downloadTotal, maxUploadRate, maxDownloadRate, connectionDuration, tcpStats, windowStats, closeErr)
 			return
 		}
 	})
@@ -2183,6 +2295,9 @@ func (s *Smart) ruleExcluded(target, node string) bool {
 // closeSameConnection closes the other connections of the target so it keeps a single exit:
 // A normal winner change affects only its own network. Forced host actions can drop both.
 func (s *Smart) closeSameConnection(metadata *C.Metadata, proxyName, target string, force bool) {
+	if !force && s.preserveActiveConnections {
+		return
+	}
 	statistic.DefaultManager.RangeSmartTarget(target, func(id string) bool {
 		if id == metadata.UUID {
 			return true

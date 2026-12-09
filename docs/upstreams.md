@@ -171,3 +171,44 @@ TCP-only 节点收到 UDP 拨号以及 DoH 重复重建。改动后相关回归�
 2,377 节点的无优先规则选点基准中，缓存命中分配由 504 B/op、8 次降为 416 B/op、5 次，冷选点约由 118,593 B/op、27 次降为 118,505 B/op、24 次。两次运行的计时波动较大，分配数据更稳定。测试使用本地可控连接，未在 iStoreOS 重测。
 
 受控对照使用 100 和 2,377 个候选，分别重复 10 和 3 轮，每轮覆盖 5 种故障场景并验证业务字节。100 节点组中，历史出口的中位交付时间从约 2,706 ms 降至 427 ms。无历史唯一出口约 101 ms，健康探测 10 次。晚恢复约 752 ms，健康探测 20 次，后二者均与基线相当。2,377 节点组中，历史出口的中位交付时间从约 3,356 ms 降至 427 ms，健康探测从 50 次降至 11 次。另有回归覆盖预探测拒绝后保留普通轮次、首波业务拨号拒绝或挂起时由第二波交付，以及真实 HTTP 健康探测的延迟发布。这些结果来自本地受控对照，未在 iStoreOS VM 重测。
+
+## Smart 观测、连接生命周期和外部带宽
+
+以 `qoli/mihomo-smart-maintenance` 的 `c742e55` 为来源，适配 `0008`、`0010–0011`、
+`0029–0036` 的相关责任。流量计量使用现有 tracker 字节计数和 manager 时钟。
+外部加分和轮试共用 Smart 的当前候选资格、手动选择、原拨号期限和优先级。
+外部拨号成功后保留普通 winner；后续同范围的请求重新检查快照时效。
+
+三项配置均默认关闭。下面的 Smart 组选项可以加入现有代理组。
+
+```yaml
+experimental:
+  smart-traffic-observation: true
+
+proxy-groups:
+  - name: SMART
+    type: smart
+    use: [my-provider]
+    preserve-active-connections: true
+    reconnect-on-download-degradation: true
+```
+
+- `smart-traffic-observation` 通过控制器的 debug 日志输出 `SmartTiming`、
+  `SmartObservation`、`SmartThroughput` 和 `TrafficSample`。数据包含客户端地址、目的地和
+  代理链。UDP/443 在达到发送量及等待门槛后可上报无回包，迟到的包仍正常交付。
+  流量窗口以批次和分片编号输出。消费端应将缺失分片记为未知。
+- `preserve-active-connections` 使普通 winner 变化和站点换 key 只影响新请求。
+  显式封锁和现有强制处置仍可关闭连接。
+- `reconnect-on-download-degradation` 要求同时开启 `preserve-active-connections`。
+  仅处理 YouTube `googlevideo.com` 和 Twitch `hls.ttvnw.net` 的自动 TCP 连接。
+  连续下行出现持续相对降速且有健康替代出口时，关闭该流并对同目的、端口和地址族短期绕开
+  该节点。客户端负责重连。关闭或清除缓存时保留其他连接与较新的 winner 实例。
+
+控制器 `GET /smart/external-rewards` 返回运行实例、配置世代和当前 revision。
+快照发布端通过同一路径 `PUT` 提交 `schema_version: 1` 的完整快照，并使用当前
+revision 作为 `base_revision`。支持 `observe`／`positive_bandwidth_v2`
+和 `apply`／`relative_bandwidth_v1`。配置重载或 provider 换代后应重新获取快照身份。
+应用模式另外要求组启用 `preserve-active-connections`，并将核心数据目录中的
+`smart-external-rewards-applied.json` 设为 JSON 布尔值 `true`。可重载核心配置，
+或调用 `POST /smart/external-rewards/policy/reload`。发布快照无法开启此开关。
+`SmartExternalReward` 中的排名是拨号前的偏好，选中回执表示通道建立。

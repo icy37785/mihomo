@@ -20,6 +20,7 @@ import (
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/mmdb"
 	"github.com/metacubex/mihomo/component/smart"
+	"github.com/metacubex/mihomo/component/smartexternal"
 	"github.com/metacubex/mihomo/component/tls"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
@@ -75,13 +76,13 @@ func (p *Proxy) AliveForTestUrl(url string) bool {
 
 // DialContext implements C.ProxyAdapter
 func (p *Proxy) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
-	conn, err := p.ProxyAdapter.DialContext(ctx, metadata)
+	conn, err := p.ProxyAdapter.DialContext(smartexternal.WithGroup(ctx, p.ProxyAdapter), metadata)
 	return conn, err
 }
 
 // ListenPacketContext implements C.ProxyAdapter
 func (p *Proxy) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C.PacketConn, error) {
-	pc, err := p.ProxyAdapter.ListenPacketContext(ctx, metadata)
+	pc, err := p.ProxyAdapter.ListenPacketContext(smartexternal.WithGroup(ctx, p.ProxyAdapter), metadata)
 	return pc, err
 }
 

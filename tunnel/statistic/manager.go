@@ -2,6 +2,7 @@ package statistic
 
 import (
 	"os"
+	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/common/atomic"
@@ -26,16 +27,19 @@ func init() {
 }
 
 type Manager struct {
-	connections   xsync.Map[string, Tracker]
-	smartTarget   xsync.Map[string, *xsync.Map[string, bool]]
-	uploadTemp    atomic.Int64
-	downloadTemp  atomic.Int64
-	uploadBlip    atomic.Int64
-	downloadBlip  atomic.Int64
-	uploadTotal   atomic.Int64
-	downloadTotal atomic.Int64
-	pid           int32
-	memory        uint64
+	trafficObservers   xsync.Map[string, TrafficObserver]
+	trafficMu          sync.Mutex
+	trafficObservation *trafficObservation
+	connections        xsync.Map[string, Tracker]
+	smartTarget        xsync.Map[string, *xsync.Map[string, bool]]
+	uploadTemp         atomic.Int64
+	downloadTemp       atomic.Int64
+	uploadBlip         atomic.Int64
+	downloadBlip       atomic.Int64
+	uploadTotal        atomic.Int64
+	downloadTotal      atomic.Int64
+	pid                int32
+	memory             uint64
 }
 
 func (m *Manager) Join(c Tracker) {
@@ -115,10 +119,23 @@ func (m *Manager) ResetStatistic() {
 	m.downloadTotal.Store(0)
 }
 
+func (m *Manager) finishTrafficObserver(tracker Tracker) {
+	if observer, ok := m.trafficObservers.LoadAndDelete(tracker.ID()); ok {
+		observer.ObserveTraffic(tracker, time.Now(), true)
+	}
+}
+
 func (m *Manager) handle() {
 	ticker := time.NewTicker(time.Second)
 
-	for range ticker.C {
+	for now := range ticker.C {
+		m.observeTrafficSample(now)
+		m.trafficObservers.RangeRelaxed(func(id string, observer TrafficObserver) bool {
+			if tracker := m.Get(id); tracker != nil {
+				observer.ObserveTraffic(tracker, now, false)
+			}
+			return true
+		})
 		m.uploadBlip.Store(m.uploadTemp.Swap(0))
 		m.downloadBlip.Store(m.downloadTemp.Swap(0))
 	}
@@ -176,4 +193,3 @@ func (m *Manager) RangeSmartTarget(target string, fn func(id string) bool) {
 		})
 	}
 }
-

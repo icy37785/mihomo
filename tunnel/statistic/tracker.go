@@ -22,6 +22,11 @@ type Tracker interface {
 	C.Connection
 }
 
+// TrafficObserver receives the manager's shared samples and the final tracker totals.
+type TrafficObserver interface {
+	ObserveTraffic(Tracker, time.Time, bool)
+}
+
 type timeBucket struct {
 	startMs int64
 	bytes   int64
@@ -37,18 +42,23 @@ type bucketWindow struct {
 }
 
 type TrackerInfo struct {
-	UUID            uuid.UUID    `json:"id"`
-	Metadata        *C.Metadata  `json:"metadata"`
-	UploadTotal     atomic.Int64 `json:"upload"`
-	DownloadTotal   atomic.Int64 `json:"download"`
-	Start           time.Time    `json:"start"`
-	Chain           C.Chain      `json:"chains"`
-	ProviderChain   C.Chain      `json:"providerChains"`
-	Rule            string       `json:"rule"`
-	RulePayload     string       `json:"rulePayload"`
-	MaxUploadRate   atomic.Int64 `json:"maxUploadRate"`
-	MaxDownloadRate atomic.Int64 `json:"maxDownloadRate"`
+	UUID             uuid.UUID    `json:"id"`
+	Metadata         *C.Metadata  `json:"metadata"`
+	UploadTotal      atomic.Int64 `json:"upload"`
+	DownloadTotal    atomic.Int64 `json:"download"`
+	Start            time.Time    `json:"start"`
+	Chain            C.Chain      `json:"chains"`
+	ProviderChain    C.Chain      `json:"providerChains"`
+	Rule             string       `json:"rule"`
+	RulePayload      string       `json:"rulePayload"`
+	MaxUploadRate    atomic.Int64 `json:"maxUploadRate"`
+	MaxDownloadRate  atomic.Int64 `json:"maxDownloadRate"`
+	downloadDegraded atomic.Bool
 }
+
+func (i *TrackerInfo) MarkDownloadDegraded() { i.downloadDegraded.Store(true) }
+
+func (i *TrackerInfo) DownloadDegraded() bool { return i.downloadDegraded.Load() }
 
 type tcpTracker struct {
 	C.Conn `json:"-"`
@@ -134,7 +144,11 @@ func (tt *tcpTracker) UnwrapWriter() (io.Writer, []N.CountFunc) {
 }
 
 func (tt *tcpTracker) Close() error {
+	tt.manager.finishTrafficObserver(tt)
 	connErr := tt.Conn.Close()
+	if tt.pushToManager && SmartTrafficObservationEnabled() {
+		tt.manager.observeTrafficLeave(tt)
+	}
 	tt.manager.Leave(tt)
 	return connErr
 }
@@ -182,6 +196,12 @@ func NewTCPTracker(conn C.Conn, manager *Manager, metadata *C.Metadata, rule C.R
 		t.TrackerInfo.RulePayload = rule.Payload()
 	}
 
+	if pushToManager && SmartTrafficObservationEnabled() {
+		manager.observeTrafficJoin(t)
+	}
+	if observer, ok := N.FindUpstream[TrafficObserver](conn, nil); ok {
+		manager.trafficObservers.Store(t.ID(), observer)
+	}
 	manager.Join(t)
 	return t
 }
@@ -239,7 +259,11 @@ func (ut *udpTracker) WriteTo(b []byte, addr net.Addr) (int, error) {
 }
 
 func (ut *udpTracker) Close() error {
+	ut.manager.finishTrafficObserver(ut)
 	connErr := ut.PacketConn.Close()
+	if ut.pushToManager && SmartTrafficObservationEnabled() {
+		ut.manager.observeTrafficLeave(ut)
+	}
 	ut.manager.Leave(ut)
 	return connErr
 }
@@ -287,6 +311,12 @@ func NewUDPTracker(conn C.PacketConn, manager *Manager, metadata *C.Metadata, ru
 		ut.TrackerInfo.RulePayload = rule.Payload()
 	}
 
+	if pushToManager && SmartTrafficObservationEnabled() {
+		manager.observeTrafficJoin(ut)
+	}
+	if observer, ok := N.FindUpstream[TrafficObserver](conn, nil); ok {
+		manager.trafficObservers.Store(ut.ID(), observer)
+	}
 	manager.Join(ut)
 	return ut
 }

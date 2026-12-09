@@ -232,16 +232,24 @@ func (s *Store) GetUnwrapEntry(group, config, target string) (UnwrapMap, bool) {
 
 // CommitTCPWinner publishes only against the same selection observed before dialing.
 func (s *Store) CommitTCPWinner(group, config, target string, selected []string, name string, at time.Time, higher map[string]struct{}) bool {
+	return s.PublishTCPWinner(group, config, target, selected, name, at, higher) != nil
+}
+
+// PublishTCPWinner returns the immutable cache identity installed by this call.
+func (s *Store) PublishTCPWinner(group, config, target string, selected []string, name string, at time.Time, higher map[string]struct{}) []string {
 	if target == "" {
-		return false
+		return nil
 	}
 	next := UnwrapMap{Proxies: []string{name}, SelectedAt: at, EligibleHigher: higher}
-	return unwrapCache.SetIf(FormatDBKey(config, group, target), next, func(current UnwrapMap, _ time.Time, _ bool) bool {
+	if unwrapCache.SetIf(FormatDBKey(config, group, target), next, func(current UnwrapMap, _ time.Time, _ bool) bool {
 		if len(selected) == 0 || len(current.Proxies) == 0 {
 			return len(selected) == len(current.Proxies)
 		}
 		return &selected[0] == &current.Proxies[0]
-	})
+	}) {
+		return next.Proxies
+	}
+	return nil
 }
 
 func (s *Store) DeleteUnwrapResult(group, config string, target string) {
