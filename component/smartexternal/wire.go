@@ -22,6 +22,7 @@ type Identity struct {
 }
 
 type Entry struct {
+	EvidenceKind     string    `json:"evidence_kind,omitempty"`
 	ConfirmationFlow uint64    `json:"confirmation_flow,omitempty"`
 	ID               string    `json:"id"`
 	SourceIP         string    `json:"source_ip"`
@@ -56,9 +57,10 @@ type Revocation struct {
 }
 
 type Snapshot struct {
-	SchemaVersion int    `json:"schema_version"`
-	Model         string `json:"model"`
-	Mode          string `json:"mode"`
+	RequestPolicy *RequestPolicy `json:"request_policy,omitempty"`
+	SchemaVersion int            `json:"schema_version"`
+	Model         string         `json:"model"`
+	Mode          string         `json:"mode"`
 	Identity
 	Revision     uint64    `json:"revision"`
 	BaseRevision uint64    `json:"base_revision"`
@@ -73,11 +75,14 @@ type EvaluatedEntry struct {
 }
 
 type Status struct {
-	SnapshotMode  string `json:"snapshot_mode"`
-	SchemaVersion int    `json:"schema_version"`
-	Model         string `json:"model"`
-	Mode          string `json:"mode"`
-	Applied       bool   `json:"applied"`
+	SupportsEvidenceScope bool   `json:"supports_evidence_scope,omitempty"`
+	SupportsRequestPolicy bool   `json:"supports_request_policy,omitempty"`
+	RequestPolicyVersion  string `json:"request_policy_version,omitempty"`
+	SnapshotMode          string `json:"snapshot_mode"`
+	SchemaVersion         int    `json:"schema_version"`
+	Model                 string `json:"model"`
+	Mode                  string `json:"mode"`
+	Applied               bool   `json:"applied"`
 	Identity
 	Revision        uint64           `json:"revision"`
 	AsOf            time.Time        `json:"as_of"`
@@ -101,15 +106,32 @@ func Invalidated(e Entry, r Revocation, now time.Time) bool {
 	return (len(r.Chains) == 0 || slices.Equal(e.Chains, r.Chains)) && e.SourceIP == r.SourceIP && e.Network == r.Network && e.AddressFamily == r.AddressFamily && slices.Contains(e.Hosts, r.Destination) && slices.Contains(e.Chains, r.Node) && slices.Contains(e.Chains, r.Group) && (e.EvidenceStart.Before(r.At) || now.Before(r.Until))
 }
 
+// 回退时保留原首选的证据身份，不携带取证客户端和域名。
+type PreferredEvidence struct {
+	EntryID         string  `json:"entry_id"`
+	Kind            string  `json:"kind"`
+	SameSource      bool    `json:"same_source"`
+	SameHost        bool    `json:"same_host"`
+	ScopeFactor     float64 `json:"scope_factor"`
+	EffectivePoints float64 `json:"effective_points"`
+}
+
 // SelectionComparison describes one decision using the candidates and cache
 // already inspected for this request. Rankings are pre-dial preferences.
 type SelectionComparison struct {
-	Trial                  bool   `json:"trial"`
-	CacheState             string `json:"cache_state"`
-	CachedNode             string `json:"cached_node,omitempty"`
-	UnweightedFirst        string `json:"unweighted_first"`
-	WeightedFirst          string `json:"weighted_first"`
-	RankChanged            bool   `json:"rank_changed"`
-	PreferredNode          string `json:"preferred_node"`
-	NativePreferenceChange string `json:"native_preference_change"`
+	PreferredEvidence      *PreferredEvidence `json:"preferred_evidence,omitempty"`
+	FullRewardFirst        string             `json:"full_reward_first,omitempty"`
+	Trial                  bool               `json:"trial"`
+	CacheState             string             `json:"cache_state"`
+	CachedNode             string             `json:"cached_node,omitempty"`
+	UnweightedFirst        string             `json:"unweighted_first"`
+	WeightedFirst          string             `json:"weighted_first"`
+	RankChanged            bool               `json:"rank_changed"`
+	PreferredNode          string             `json:"preferred_node"`
+	NativePreferenceChange string             `json:"native_preference_change"`
+	FallbackReason         string             `json:"fallback_reason,omitempty"`
+	PreferredAttemptMillis *int64             `json:"preferred_attempt_ms,omitempty"`
+	FallbackElapsedMillis  *int64             `json:"fallback_elapsed_ms,omitempty"`
+	SelectionElapsedMillis *int64             `json:"selection_elapsed_ms,omitempty"`
+	CalibrationFactor      float64            `json:"calibration_factor,omitempty"`
 }

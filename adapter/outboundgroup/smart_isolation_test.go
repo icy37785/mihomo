@@ -71,7 +71,7 @@ func TestSmartConcurrentAddressFamiliesDialIndependently(t *testing.T) {
 func TestSmartUDPWinnerDoesNotCloseTCPTracker(t *testing.T) {
 	first := outbound.NewBase(outbound.BaseOption{Name: "tcp-exit", Type: C.Compatible})
 	second := smartUDPTestProxy{name: "udp-exit", udp: true}
-	group := smartUDPTestGroup(t, second)
+	group := newTCPContractGroup(t, second)
 
 	conn, peer := net.Pipe()
 	defer peer.Close()
@@ -84,6 +84,6 @@ func TestSmartUDPWinnerDoesNotCloseTCPTracker(t *testing.T) {
 	udp := metadata.Clone()
 	udp.UUID = ""
 	udp.NetWork = C.UDP
-	group.adoptUnwrapWinner(udp, second)
+	require.NotEmpty(t, group.adoptWinner(t.Context(), udp, second, nil, group.GetProxies(false), smartPrioritySelection{}, false))
 	require.NotNil(t, statistic.DefaultManager.Get(metadata.UUID))
 }

@@ -272,7 +272,7 @@ func (s *Smart) acceptRecoveryPreview(ctx context.Context, metadata *C.Metadata,
 	blocked := s.store.GetBlockedNodes(s.Name(), s.configName)
 	lookupTarget, extra := failLookupTargets(metadata, false)
 	failed, targetBlocked := s.store.GetHostStatus(s.Name(), s.configName, lookupTarget, int(s.hostFailLimit.Load()), extra...)
-	if blocked[name] || (failed[name] != 0 && (!targetBlocked || failed[name] == 1)) ||
+	if blocked[name] || s.downloadCooling(metadata, name) || (failed[name] != 0 && (!targetBlocked || failed[name] == 1)) ||
 		s.exitWatch.Defer(metadata.WildcardTarget, name, time.Now(), smart.ProbeTimeout) || !offer.publish() {
 		return false
 	}

@@ -73,6 +73,29 @@ func TestSmartUDPLeavesTimeForNextCandidate(t *testing.T) {
 	require.Empty(t, winner)
 }
 
+type prioritySortProxy struct {
+	smartUDPTestProxy
+	factorDelay uint16
+}
+
+func (p prioritySortProxy) LastDelayForTestUrl(string) uint16 { return p.factorDelay }
+func (p prioritySortProxy) Type() C.AdapterType               { return C.Socks5 }
+
+func TestSmartPrioritySortOnlyUsesQualityInRanking(t *testing.T) {
+	low := prioritySortProxy{smartUDPTestProxy: smartUDPTestProxy{name: "low-region"}, factorDelay: 10}
+	high := prioritySortProxy{smartUDPTestProxy: smartUDPTestProxy{name: "high-region"}, factorDelay: 100}
+	m := &C.Metadata{NetWork: C.TCP, Host: "priority.example", SmartTarget: "priority"}
+	hard := smartUDPTestGroup(t, low, high)
+	hard.applyPolicyPriority("high-region:2")
+	want, _, _ := hard.selectProxies(m.Clone(), hard.GetProxies(false))
+	require.Equal(t, "high-region", want[0].Name())
+	soft := smartUDPTestGroup(t, low, high)
+	soft.applyPolicyPriority("high-region:2")
+	soft.prioritySortOnly = true
+	want, _, _ = soft.selectProxies(m.Clone(), soft.GetProxies(false))
+	require.Equal(t, "low-region", want[0].Name())
+}
+
 func TestSmartRejectsTCPOnlyUDPCandidates(t *testing.T) {
 	p := smartUDPTestProxy{name: "tcp-only", listen: func(context.Context) (C.PacketConn, error) {
 		t.Error("attempted UDP on a TCP-only proxy")

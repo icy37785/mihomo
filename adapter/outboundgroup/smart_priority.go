@@ -135,26 +135,27 @@ func (s *Smart) priorityDialStages(proxies []C.Proxy) []smartTCPDialStage {
 	return stages
 }
 
-func (s *Smart) adoptTCPWinner(ctx context.Context, metadata *C.Metadata, p C.Proxy, cached []string, members []C.Proxy, priority smartPrioritySelection, fixed bool) []string {
+func (s *Smart) adoptWinner(ctx context.Context, metadata *C.Metadata, p C.Proxy, cached []string, members []C.Proxy, priority smartPrioritySelection, fixed bool) []string {
 	name := p.Name()
-	s.tcpWinnerMu.Lock()
-	defer s.tcpWinnerMu.Unlock()
+	s.winnerMu.Lock()
+	defer s.winnerMu.Unlock()
 	selected := s.selected.Load()
-	if ctx.Err() != nil || (fixed && selected != name) || (!fixed && selected != "") {
+	if ctx.Err() != nil || s.ctx.Err() != nil || (fixed && selected != name) || (!fixed && selected != "") {
 		return nil
 	}
-	if !sameRecoveryMembers(s.GetProxies(false), members) {
+	if !sameRecoveryMembers(s.GetProxies(false), members) || (!fixed && s.downloadCooling(metadata, name)) {
 		return nil
 	}
 	key := s.unwrapKey(metadata)
 	current, expired := s.store.GetUnwrapEntry(s.Name(), s.configName, key)
+	hardPriority := metadata.NetWork == C.TCP && !fixed && !s.prioritySortOnly && len(s.policyPriority) > 0
 	if len(cached) != 0 && len(current.Proxies) != 0 && &cached[0] == &current.Proxies[0] && cached[0] == name && !priority.reselect &&
-		(len(s.policyPriority) == 0 || fixed || !current.SelectedAt.IsZero()) && !expired {
+		(!hardPriority || !current.SelectedAt.IsZero()) && !expired {
 		return current.Proxies
 	}
 	var higher map[string]struct{}
 	var at time.Time
-	if len(s.policyPriority) > 0 && !fixed {
+	if hardPriority {
 		at = time.Now()
 		eligible := priority.eligible
 		if eligible == nil {
@@ -168,7 +169,7 @@ func (s *Smart) adoptTCPWinner(ctx context.Context, metadata *C.Metadata, p C.Pr
 			}
 		}
 	}
-	winner := s.store.PublishTCPWinner(s.Name(), s.configName, key, cached, name, at, higher)
+	winner := s.store.PublishWinner(s.Name(), s.configName, key, cached, name, at, higher)
 	if winner != nil {
 		s.closeSameConnection(metadata, name, metadata.SmartTarget, false)
 	}

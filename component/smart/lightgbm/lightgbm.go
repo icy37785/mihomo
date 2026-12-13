@@ -1051,6 +1051,22 @@ func extractPortFeature(port uint16) int {
 	return 0
 }
 
+// RequestPurpose 复用模型已有的服务特征用于观测，不推测业务内容或改变特征顺序。
+func RequestPurpose(host string, port uint16) string {
+	switch deriveConnectionType(port, extractDomainTypeFeature(host), extractPortFeature(port)) {
+	case 2:
+		return "media"
+	case 3:
+		return "communication"
+	case 5:
+		return "download"
+	case 6, 7:
+		return "latency"
+	default:
+		return "general"
+	}
+}
+
 // deriveConnectionType returns the connection type code of the model: 1 web, 2 streaming,
 // 3 realtime, 4 database, 5 file transfer, 6 API, 7 DNS.
 func deriveConnectionType(port uint16, addressFeature, portFeature int) int {

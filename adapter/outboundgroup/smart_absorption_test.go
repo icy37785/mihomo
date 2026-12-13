@@ -158,7 +158,7 @@ func TestSmartUDPLateReplyAfterObservation(t *testing.T) {
 	proxy := outbound.NewBase(outbound.BaseOption{Name: "first", Type: C.Compatible})
 	m := &C.Metadata{Type: C.TUN, NetWork: C.UDP, Host: "sample.test", DstPort: 443}
 	events := make(chan smartUDPEvent, 5)
-	c := observeSmartUDP(outbound.NewPacketConn(local, proxy), m, "test", "first", func(e smartUDPEvent) { events <- e }).(*observedSmartUDPConn)
+	c := observeSmartUDP(outbound.NewPacketConn(local, proxy), m, "test", "first", "", func(e smartUDPEvent) { events <- e }).(*observedSmartUDPConn)
 	require.Equal(t, "association_opened", (<-events).Event)
 	_, err = c.WriteTo(make([]byte, 1), remote.LocalAddr())
 	require.NoError(t, err)

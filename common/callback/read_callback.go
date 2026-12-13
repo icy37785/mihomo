@@ -21,7 +21,7 @@ func (c *firstReadCallBackConn) Read(b []byte) (n int, err error) {
 		return c.Conn.Read(b)
 	}
 	defer func() {
-		if c.read.CompareAndSwap(false, true) {
+		if (n > 0 || err != nil) && c.read.CompareAndSwap(false, true) {
 			c.callback(err)
 		}
 	}()
@@ -32,8 +32,9 @@ func (c *firstReadCallBackConn) ReadBuffer(buffer *buf.Buffer) (err error) {
 	if c.read.Load() {
 		return c.Conn.ReadBuffer(buffer)
 	}
+	before := buffer.Len()
 	defer func() {
-		if c.read.CompareAndSwap(false, true) {
+		if (buffer.Len() > before || err != nil) && c.read.CompareAndSwap(false, true) {
 			c.callback(err)
 		}
 	}()
@@ -94,7 +95,7 @@ func (c *firstReadCallBackPacketConn) onRead() {
 
 func (c *firstReadCallBackPacketConn) ReadFrom(b []byte) (n int, addr net.Addr, err error) {
 	n, addr, err = c.PacketConn.ReadFrom(b)
-	if err == nil {
+	if err == nil && n > 0 {
 		c.onRead()
 	}
 	return
@@ -102,7 +103,7 @@ func (c *firstReadCallBackPacketConn) ReadFrom(b []byte) (n int, addr net.Addr, 
 
 func (c *firstReadCallBackPacketConn) WaitReadFrom() (data []byte, put func(), addr net.Addr, err error) {
 	data, put, addr, err = c.PacketConn.WaitReadFrom()
-	if err == nil {
+	if err == nil && len(data) > 0 {
 		c.onRead()
 	}
 	return

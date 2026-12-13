@@ -64,7 +64,22 @@ func (s *Smart) tcpDialStages(ctx context.Context, metadata *C.Metadata, proxies
 	return stages
 }
 
-func (s *Smart) raceTCPDial(ctx context.Context, metadata *C.Metadata, proxies []C.Proxy, stages []smartTCPDialStage, stagger bool) (outcome smartTCPDialOutcome) {
+var errSmartRouteChanged = errors.New("smart route changed during dial")
+
+func (s *Smart) raceTCPDial(ctx context.Context, metadata *C.Metadata, members, proxies []C.Proxy, stages []smartTCPDialStage, stagger bool, choice *smartExternalChoice) (outcome smartTCPDialOutcome) {
+	if choice.proxy != nil {
+		// 首选只获得先行时间，不缩短它的连接期限。普通候选仍按原批次启动。
+		wait := s.dialTimeout(metadata, choice.proxy, externalBudget(ctx))
+		if choice.calibration.HeadStartFactor > 0 {
+			wait = time.Duration(float64(wait) * choice.calibration.HeadStartFactor)
+		}
+		proxies = append([]C.Proxy{choice.proxy}, proxies...)
+		for i := range stages {
+			stages[i].begin++
+			stages[i].end++
+		}
+		stages = append([]smartTCPDialStage{{end: 1, wait: wait}}, stages...)
+	}
 	if len(stages) == 0 {
 		outcome.err = C.ErrNotSupport
 		return
@@ -92,7 +107,11 @@ func (s *Smart) raceTCPDial(ctx context.Context, metadata *C.Metadata, proxies [
 			if ctx.Err() != nil {
 				break
 			}
-			p, target := proxies[i], metadata.Clone()
+			p := proxies[i]
+			if choice.selection.Comparison != nil && p.Name() != choice.selection.Comparison.PreferredNode {
+				choice.startFallback()
+			}
+			target := metadata.Clone()
 			if !started[i] {
 				started[i] = true
 				outcome.attempted = append(outcome.attempted, p)
@@ -109,7 +128,7 @@ func (s *Smart) raceTCPDial(ctx context.Context, metadata *C.Metadata, proxies [
 				}
 			}()
 		}
-		if stagger && next < len(stages) {
+		if (stagger || choice.proxy != nil && next == 1) && next < len(stages) {
 			timer = time.NewTimer(stage.wait)
 			tick = timer.C
 		}
@@ -127,6 +146,13 @@ func (s *Smart) raceTCPDial(ctx context.Context, metadata *C.Metadata, proxies [
 			launch()
 		case result := <-results:
 			pending--
+			choice.attempted(result.proxy.Name(), result.elapsed, result.err)
+			if choice.isExternal(result.proxy) && result.err == nil {
+				if !s.acceptExternal(choice, metadata, members, result.conn) {
+					_ = result.conn.Close()
+					continue
+				}
+			}
 			if result.err == nil {
 				if ctx.Err() != nil {
 					_ = result.conn.Close()
@@ -135,7 +161,7 @@ func (s *Smart) raceTCPDial(ctx context.Context, metadata *C.Metadata, proxies [
 				outcome.smartRecoveryDial = result
 				return
 			}
-			if ctx.Err() == nil && (tunnel.ShouldStopRetry(result.err) || errors.Is(result.err, context.Canceled)) {
+			if ctx.Err() == nil && (tunnel.ShouldStopRetry(result.err) || errors.Is(result.err, context.Canceled) && !choice.isExternal(result.proxy)) {
 				outcome.smartRecoveryDial = result
 				return
 			}

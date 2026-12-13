@@ -235,8 +235,12 @@ func (s *Store) CommitTCPWinner(group, config, target string, selected []string,
 	return s.PublishTCPWinner(group, config, target, selected, name, at, higher) != nil
 }
 
-// PublishTCPWinner returns the immutable cache identity installed by this call.
 func (s *Store) PublishTCPWinner(group, config, target string, selected []string, name string, at time.Time, higher map[string]struct{}) []string {
+	return s.PublishWinner(group, config, target, selected, name, at, higher)
+}
+
+// PublishWinner 仅在选路快照未变化时发布已交付的出口，返回不可变的缓存身份。
+func (s *Store) PublishWinner(group, config, target string, selected []string, name string, at time.Time, higher map[string]struct{}) []string {
 	if target == "" {
 		return nil
 	}
@@ -261,13 +265,16 @@ func (s *Store) DeleteUnwrapResult(group, config string, target string) {
 }
 
 // InvalidateUnwrapResult only removes the entry returned to this selection.
-func (s *Store) InvalidateUnwrapResult(group, config, target string, selected []string) {
+func (s *Store) InvalidateUnwrapResult(group, config, target string, selected []string) bool {
 	if target == "" || len(selected) == 0 {
-		return
+		return false
 	}
+	var removed bool
 	unwrapCache.DeleteIf(FormatDBKey(config, group, target), func(current UnwrapMap) bool {
-		return len(current.Proxies) != 0 && &current.Proxies[0] == &selected[0]
+		removed = len(current.Proxies) != 0 && &current.Proxies[0] == &selected[0]
+		return removed
 	})
+	return removed
 }
 
 func (s *Store) UpdateBlockedNodesCache(group, config string, updates map[string]*NodeState) {

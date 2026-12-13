@@ -101,6 +101,7 @@ func (s *Smart) dialCohortHealthy(proxies []C.Proxy) bool {
 
 type smartRecoveredExit struct {
 	key     smartFloodKey
+	members []C.Proxy
 	failed  string
 	name    string
 	expires time.Time
@@ -121,20 +122,23 @@ func (b *smartRecoveryBatch) matches(key smartFloodKey, failed string) bool {
 	return b.key == key && b.failed == failed
 }
 
-func (s *Smart) preferRecoveredExit(metadata *C.Metadata, proxies []C.Proxy) {
+// preferRecoveredExit 在候选顺序里提升已恢复出口，返回是否实际改变了首选。
+func (s *Smart) preferRecoveredExit(metadata *C.Metadata, proxies []C.Proxy) bool {
 	recovered := s.recoveredExit.Load()
 	if recovered == nil || len(proxies) < 2 || proxies[0].Name() != recovered.failed ||
-		!time.Now().Before(recovered.expires) || s.floodKey(metadata) != recovered.key {
-		return
+		!time.Now().Before(recovered.expires) || s.floodKey(metadata) != recovered.key ||
+		!sameRecoveryMembers(s.GetProxies(false), recovered.members) || s.downloadCooling(metadata, recovered.name) {
+		return false
 	}
 	for i := 1; i < len(proxies); i++ {
 		if proxies[i].Name() == recovered.name && proxies[i].AliveForTestUrl(s.testUrl) {
 			p := proxies[i]
 			copy(proxies[1:i+1], proxies[:i])
 			proxies[0] = p
-			return
+			return true
 		}
 	}
+	return false
 }
 
 // Start a bounded check for backups marked down by earlier health checks.
@@ -207,7 +211,7 @@ func (s *Smart) staleRecoveryMembers(metadata *C.Metadata, members []C.Proxy, fa
 	var cohort []C.Proxy
 	for _, p := range members {
 		name := p.Name()
-		if name == failed || blocked[name] || (failedNodes[name] != 0 && (!targetBlocked || failedNodes[name] == 1)) ||
+		if name == failed || blocked[name] || s.downloadCooling(metadata, name) || (failedNodes[name] != 0 && (!targetBlocked || failedNodes[name] == 1)) ||
 			s.exitWatch.Defer(metadata.WildcardTarget, name, now, smart.ProbeTimeout) {
 			continue
 		}
@@ -256,10 +260,10 @@ func (s *Smart) checkStaleAlternatives(metadata *C.Metadata, batch *smartRecover
 		go func() {
 			defer wg.Done()
 			_, err := p.URLTest(ctx, s.testUrl, expected)
-			if err == nil && ctx.Err() == nil && p.AliveForTestUrl(s.testUrl) {
+			if err == nil && ctx.Err() == nil && p.AliveForTestUrl(s.testUrl) && sameRecoveryMembers(s.GetProxies(false), members) && !s.downloadCooling(metadata, p.Name()) {
 				reportRecovered.Do(func() {
 					s.recoveredExit.Store(&smartRecoveredExit{
-						key: batch.key, failed: batch.failed, name: p.Name(),
+						key: batch.key, failed: batch.failed, name: p.Name(), members: members,
 						expires: time.Now().Add(C.DefaultTCPTimeout),
 					})
 					close(batch.recovered)
@@ -385,9 +389,13 @@ func (s *Smart) dialWhileRecovering(ctx context.Context, metadata *C.Metadata, p
 				continue
 			}
 			target := metadata.Clone()
-			candidates, _, _ := s.selectProxies(target, s.GetProxies(false))
+			members := s.GetProxies(false)
+			if !sameRecoveryMembers(members, batch.members) {
+				continue
+			}
+			candidates, _, _ := s.selectProxies(target, members)
 			for _, p := range candidates {
-				if p.Name() != primary.Name() && p.AliveForTestUrl(s.testUrl) {
+				if p.Name() != primary.Name() && p.AliveForTestUrl(s.testUrl) && !s.downloadCooling(metadata, p.Name()) {
 					backup = p
 					launch(p, target)
 					pending++

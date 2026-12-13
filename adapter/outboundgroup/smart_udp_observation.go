@@ -51,11 +51,14 @@ type observedSmartUDPConn struct {
 	replyTimer *time.Timer
 }
 
-func observeSmartUDP(conn C.PacketConn, metadata *C.Metadata, group, node string, emit func(smartUDPEvent)) C.PacketConn {
+func observeSmartUDP(conn C.PacketConn, metadata *C.Metadata, group, node, flowID string, emit func(smartUDPEvent)) C.PacketConn {
+	if flowID == "" {
+		flowID = utils.NewUUIDV4().String()
+	}
 	host, source, family := smartexternal.TrafficScope(metadata)
 	c := &observedSmartUDPConn{PacketConn: conn, metadata: metadata, emit: emit, base: smartUDPEvent{
 		SchemaVersion: 1, CoreVersion: C.Version, RuntimeID: smartexternal.Default.Identity().RuntimeID,
-		ConfigurationID: metadata.ObservationConfigurationID, FlowID: utils.NewUUIDV4().String(),
+		ConfigurationID: metadata.ObservationConfigurationID, FlowID: flowID,
 		Group: group, Node: node, Target: metadata.SmartTarget, Destination: host,
 		Network: "udp", AddressFamily: family, SourceIP: source, DestinationPort: metadata.DstPort,
 	}}

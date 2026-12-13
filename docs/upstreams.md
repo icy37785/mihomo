@@ -174,10 +174,11 @@ TCP-only 节点收到 UDP 拨号以及 DoH 重复重建。改动后相关回归�
 
 ## Smart 观测、连接生命周期和外部带宽
 
-以 `qoli/mihomo-smart-maintenance` 的 `c742e55` 为来源，适配 `0008`、`0010–0011`、
-`0029–0036` 的相关责任。流量计量使用现有 tracker 字节计数和 manager 时钟。
-外部加分和轮试共用 Smart 的当前候选资格、手动选择、原拨号期限和优先级。
-外部拨号成功后保留普通 winner；后续同范围的请求重新检查快照时效。
+以 `qoli/mihomo-smart-maintenance` 的 `d3b7547` 为最新来源，适配 `0008`、`0010–0011`、
+`0029–0041` 的行为契约。继续复用 tracker 字节计数、manager 共用时钟及其已有的连接级吞吐窗口。
+外部选路不绕开当前候选资格、手动选择、原请求期限和原生 winner；首选仅获得按预算限制的先行，
+真实拨号结果仍与实际交付分开记录。新 winner 仅在读取的缓存实例、配置和 provider 成员世代仍有效时发布。
+TCP/UDP 分别校验迟到拨号结果；Google Video、Twitch HLS 与同规则下其他流量使用独立 winner。
 
 三项配置均默认关闭。下面的 Smart 组选项可以加入现有代理组。
 
@@ -194,8 +195,10 @@ proxy-groups:
 ```
 
 - `smart-traffic-observation` 通过控制器的 debug 日志输出 `SmartTiming`、
-  `SmartObservation`、`SmartThroughput` 和 `TrafficSample`。数据包含客户端地址、目的地和
-  代理链。UDP/443 在达到发送量及等待门槛后可上报无回包，迟到的包仍正常交付。
+  `SmartObservation`、`SmartThroughput`、`SmartDecision` 和 `TrafficSample`。数据包含客户端地址、目的地和
+  代理链。UDP/443 在达到发送量及等待门槛后可上报无回包；该事件仅表示观察窗口内未见回包，
+  不算失败，迟到的包仍正常交付。决策/交付事件共用 `flow_id`，并记录跟踪器 ID、首响应、
+  有效吞吐和关闭结果；仅用于可归因的非内部 Smart 流，且不包含订阅或证据中的源主机列表。
   流量窗口以批次和分片编号输出。消费端应将缺失分片记为未知。
 - `preserve-active-connections` 使普通 winner 变化和站点换 key 只影响新请求。
   显式封锁和现有强制处置仍可关闭连接。
@@ -212,3 +215,38 @@ revision 作为 `base_revision`。支持 `observe`／`positive_bandwidth_v2`
 `smart-external-rewards-applied.json` 设为 JSON 布尔值 `true`。可重载核心配置，
 或调用 `POST /smart/external-rewards/policy/reload`。发布快照无法开启此开关。
 `SmartExternalReward` 中的排名是拨号前的偏好，选中回执表示通道建立。
+
+### Smart 三阶段适配（2026-12-13）
+
+对照 `mihomo@d2c3fe8b` 与维护库 `d3b7547`（`0007`、`0013–0014`、`0017–0018`、
+`0029`、`0034` 修订及 `0037–0041`，增量提交 `4f437c4`、`cfd2a3f`、`5dfa6f4`、`d3b7547`）。
+
+1. **原生选路**。UDP 子期限耗尽或适配器同时返回 socket 与错误时关闭该 socket。迟到的请求不能覆盖或删除另一请求选出的实例。443 上的 Google Video、Twitch HLS 各自与普通流量隔离，仍沿用原生规则/ASN 历史。TCP 健康命中与普通冷启动不等待。近期同目的地失败、处于洪峰或有恢复批次时，一个请求优先探索；同目的地、地址族、成员快照的其他请求最多等待剩余预算的三分之一且不超过 200 ms，再独立建连。预算不足 100 ms 时不等待。首次无历史的故障不保证减少并发尝试。
+2. **偏好与回退**。可选 `policy-priority-sort-only: true` 让倍率作为偏好而不是硬分层，冷排序使用延迟除以倍率，已有模型权重不重复乘倍率。外部首选不会写入普通 winner；TCP 最迟在剩余预算三分之一时启动备用，明确失败提前启动，首选仍可在原期限内胜出。同次尝试去重。两分钟内同组、同协议的探索首选两次发生明确传输错误且各自替补成功，下一分钟仅跳过该出口的探索（每组每协议最多 64 条）。取消、超时、竞速落败、策略变化和全败均不是该避让的依据。
+3. **结果反馈**。选路回执提供 `selection_comparison` 中的 `unweighted_first`、`full_reward_first`、`weighted_first`、`preferred_node`、`preferred_evidence`、`fallback_reason`、`preferred_attempt_ms`、`fallback_elapsed_ms` 和 `selection_elapsed_ms`。缺失表示未观测，0 表示不足 1 ms。顶层 `chains` 是实际交付的链，`preferred_dial_fallback` 表示首选未交付。回执的 `flow_id` 关联 `SmartDecision` 的关闭记录与 `tracker_id`。TCP 首响应从通道就绪计，UDP 从首次发送计，不等同于应用层请求时延。吞吐需要至少两个连续完整的 3 秒下行窗口，使用相邻窗口较小值的均值。混合 UDP 目的地、无有效响应、主动取消、链或世代不匹配不计正样本。
+
+#### 发布方可选扩展
+
+先用 `GET /smart/external-rewards?summary=true` 确认 `supports_request_policy` 和 `supports_evidence_scope`。以下是 `apply` 快照的**附加字段**，不是独立请求体：
+
+```json
+{
+  "request_policy": {
+    "version": "request_purpose_v1",
+    "default_factor": 0.5,
+    "rules": [
+      {"host":"video.example.org", "match":"suffix", "purpose":"media", "factor":1},
+      {"host":"api.example.org", "match":"exact", "group":"SMART", "purpose":"latency", "factor":0.2}
+    ]
+  }
+}
+```
+
+规则数 1–128，系数 `(0,1]`，用途为 `general`、`download`、`media`、`communication`、`latency`。精确匹配优先，其次最长后缀，再按指定组到 Smart 的距离。无效规则或证据类型拒绝整份快照。未指定 `evidence_kind` 的条目保持来源、Host、协议、地址族和完整分组链精确匹配；只有带用途策略的快照可以指定以下类型：
+
+- `known_bandwidth`：同配置、同 Smart 组、同协议及地址族内可跨主机、来源及外层分组复用。
+- `unclassified_sustained`、`unclassified_distinct_flows`：在上述边界内，同源同主机、仅同主机、仅同源、均不同的范围系数依次为 1、0.75、0.5、0。
+
+发布时按组、协议、地址族与出口构建索引。每个出口只取一份经过衰减、范围折扣且未撤销的最佳证据，再乘用途及校准系数；证据不会累加或延期。探索按 Smart 组及协议计次，旧格式仍按服务范围计次。
+
+开启观测或应用加分时，代理组 JSON 的 `smart-feedback` 提供当前配置下按协议/用途分组的 `native`、`reward`、`trial`、`fallback` 汇总。校准只作用于 `request_purpose_v1`，不会改变默认选路或持久化模型。统计仅存内存，每组最多 32 个桶，15 分钟无新样本即过期。原生与对照路径各有至少 20 个有效响应后才比较；下载和媒体的速率比较还需各有 20 个持续传输样本。基线为每 10 次探索一次，结果较差时降至每 20 次、较好时提高到每 5 次；先行时间和额外奖励的校准倍率限于 0.5–1。以上是本地保守参数，不是实网收益承诺。

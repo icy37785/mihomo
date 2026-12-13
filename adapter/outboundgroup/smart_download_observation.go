@@ -2,6 +2,7 @@ package outboundgroup
 
 import (
 	"encoding/json"
+	"net"
 	"strings"
 	"sync"
 	"time"
@@ -77,6 +78,7 @@ type smartDownloadObserver struct {
 	closed                                     bool
 	last, reportAt                             time.Time
 	upload, download, reportedUp, reportedDown int64
+	delivery                                   *smartDelivery
 	quality                                    smartDownloadQuality
 	low                                        bool
 }
@@ -100,7 +102,11 @@ type smartDownloadPacketConn struct {
 
 func (c *smartDownloadPacketConn) Upstream() any           { return c.PacketConn }
 func (c *smartDownloadPacketConn) ReaderReplaceable() bool { return true }
-func (c *smartDownloadPacketConn) WriterReplaceable() bool { return true }
+func (c *smartDownloadPacketConn) WriterReplaceable() bool { return c.observer.delivery == nil }
+func (c *smartDownloadPacketConn) WriteTo(data []byte, addr net.Addr) (int, error) {
+	c.observer.delivery.destination(addr)
+	return c.PacketConn.WriteTo(data, addr)
+}
 func (c *smartDownloadPacketConn) ObserveTraffic(tracker statistic.Tracker, now time.Time, closed bool) {
 	c.observer.observe(tracker, now, closed)
 }
@@ -139,6 +145,9 @@ func (o *smartDownloadObserver) observe(tracker statistic.Tracker, now time.Time
 	o.closed = closed
 	up, down := info.UploadTotal.Load(), info.DownloadTotal.Load()
 	reason, rate, reference := o.quality.observe(o.last, now, up-o.upload, down-o.download)
+	if o.delivery != nil {
+		o.delivery.sample(rate, o.quality.start.IsZero())
+	}
 	if reason == "sustained-low-throughput" && o.low {
 		reason = ""
 	}
@@ -164,6 +173,9 @@ func (o *smartDownloadObserver) observe(tracker statistic.Tracker, now time.Time
 	o.last, o.upload, o.download = now, up, down
 	o.mu.Unlock()
 
+	if closed && o.delivery != nil {
+		o.delivery.finish(o.group, tracker)
+	}
 	if statistic.SmartTrafficObservationEnabled() {
 		if window != nil {
 			logSmartDownloadEvent(*window)
@@ -176,7 +188,7 @@ func (o *smartDownloadObserver) observe(tracker statistic.Tracker, now time.Time
 			logSmartDownloadEvent(event)
 		}
 	}
-	if !closed && reason == "sustained-rate-drop" {
+	if !closed && reason == "sustained-rate-drop" && (statistic.SmartTrafficObservationEnabled() || o.group.downloadCooldown != nil) {
 		o.group.handleDownloadDegradation(tracker, o.proxy, o.winner, host, source, family, now)
 	}
 }
@@ -196,9 +208,34 @@ type smartDownloadKey struct {
 	proxy        string
 }
 
-func smartDownloadHost(host string) bool {
-	return host == "googlevideo.com" || strings.HasSuffix(host, ".googlevideo.com") ||
-		host == "hls.ttvnw.net" || strings.HasSuffix(host, ".hls.ttvnw.net")
+func smartMediaDomain(host string) string {
+	switch {
+	case host == "googlevideo.com" || strings.HasSuffix(host, ".googlevideo.com"):
+		return "googlevideo.com"
+	case host == "hls.ttvnw.net" || strings.HasSuffix(host, ".hls.ttvnw.net"):
+		return "hls.ttvnw.net"
+	}
+	return ""
+}
+
+func smartMediaScope(m *C.Metadata) string {
+	if m.Type == C.INNER || m.DstPort != 443 {
+		return ""
+	}
+	host := m.ObservationHost
+	if host == "" {
+		host = m.RuleHost()
+	}
+	return smartMediaDomain(strings.ToLower(strings.TrimSuffix(host, ".")))
+}
+
+func (s *Smart) downloadCooling(m *C.Metadata, node string) bool {
+	if s.downloadCooldown == nil || m.NetWork != C.TCP || m.Type == C.INNER {
+		return false
+	}
+	host, _, family := smartexternal.TrafficScope(m)
+	_, cooling := s.downloadCooldown.Get(smartDownloadKey{host, family, m.DstPort, node})
+	return cooling
 }
 
 func (s *Smart) downloadCandidates(metadata *C.Metadata, members []C.Proxy) []C.Proxy {
@@ -206,7 +243,7 @@ func (s *Smart) downloadCandidates(metadata *C.Metadata, members []C.Proxy) []C.
 		return members
 	}
 	host, _, family := smartexternal.TrafficScope(metadata)
-	if !smartDownloadHost(host) {
+	if smartMediaDomain(host) == "" {
 		return members
 	}
 	var filtered []C.Proxy
@@ -235,7 +272,7 @@ func newSmartDownloadCooldown() *lru.LruCache[smartDownloadKey, struct{}] {
 func (s *Smart) handleDownloadDegradation(tracker statistic.Tracker, proxy C.Proxy, winner []string, host, source, family string, now time.Time) {
 	info := tracker.Info()
 	m := info.Metadata
-	if m.NetWork != C.TCP || !smartDownloadHost(host) || s.selected.Load() != "" || s.ctx.Err() != nil {
+	if m.NetWork != C.TCP || smartMediaDomain(host) == "" || s.selected.Load() != "" || s.ctx.Err() != nil {
 		return
 	}
 	identity := smartexternal.Default.Identity()
@@ -249,14 +286,14 @@ func (s *Smart) handleDownloadDegradation(tracker statistic.Tracker, proxy C.Pro
 		return
 	}
 
-	s.tcpWinnerMu.Lock()
+	s.winnerMu.Lock()
 	if s.selected.Load() != "" {
-		s.tcpWinnerMu.Unlock()
+		s.winnerMu.Unlock()
 		return
 	}
 	members := s.GetProxies(false)
 	if member := s.indexMembers(members); member != nil && member.byName[proxy.Name()] == nil {
-		s.tcpWinnerMu.Unlock()
+		s.winnerMu.Unlock()
 		return
 	}
 	available := s.eligibleMembers(m, members, false)
@@ -273,7 +310,7 @@ func (s *Smart) handleDownloadDegradation(tracker statistic.Tracker, proxy C.Pro
 		s.downloadCooldown.Set(key, struct{}{})
 		s.store.InvalidateUnwrapResult(s.Name(), s.configName, s.unwrapKey(m), winner)
 	}
-	s.tcpWinnerMu.Unlock()
+	s.winnerMu.Unlock()
 	if hasAlternative {
 		info.MarkDownloadDegraded()
 		if err := tracker.Close(); err != nil {

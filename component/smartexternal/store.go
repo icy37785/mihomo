@@ -27,6 +27,7 @@ type Store struct {
 	revocations    []Revocation
 	observed       uint64
 	routes         map[string][]Entry
+	scoped         map[scopedKey]map[string]evidenceBuckets
 	trials         map[string]*trialState
 }
 
@@ -42,6 +43,7 @@ func (s *Store) ResetConfiguration() {
 	s.revocations = nil
 	s.observed = 0
 	s.routes = nil
+	s.scoped = nil
 	s.trials = nil
 }
 
@@ -50,6 +52,9 @@ func (s *Store) Replace(in Snapshot, now time.Time) error {
 	defer s.mu.Unlock()
 	if in.SchemaVersion != SchemaVersion || !((in.Model == Model && in.Mode == "observe") || (in.Model == RelativeModel && in.Mode == "apply")) {
 		return errors.New("unsupported external reward model or mode")
+	}
+	if err := in.RequestPolicy.validate(in.Mode); err != nil {
+		return err
 	}
 	if in.Identity != s.identity {
 		return errors.New("external reward runtime or configuration identity changed")
@@ -63,6 +68,15 @@ func (s *Store) Replace(in Snapshot, now time.Time) error {
 	ids := map[string]bool{}
 	scopes := map[string]bool{}
 	for _, e := range in.Entries {
+		switch e.EvidenceKind {
+		case "": // 旧发布端与中性条目。
+		case "known_bandwidth", "unclassified_sustained", "unclassified_distinct_flows":
+			if in.Mode != "apply" || in.RequestPolicy == nil {
+				return errors.New("scoped bandwidth evidence requires an apply request policy")
+			}
+		default:
+			return errors.New("unsupported bandwidth evidence kind")
+		}
 		ip, err := netip.ParseAddr(e.SourceIP)
 		if err != nil || ip.Unmap().String() != e.SourceIP || e.ID == "" || e.Service == "" || len(e.Hosts) != 1 || len(e.Chains) == 0 || e.Network != "tcp" && e.Network != "udp" || e.AddressFamily != "ipv4" && e.AddressFamily != "ipv6" && e.AddressFamily != "unknown" {
 			return errors.New("external reward lacks an exact source, target, protocol, address family or full chain")
@@ -139,6 +153,11 @@ func (s *Store) Status(now time.Time) Status {
 	defer s.mu.Unlock()
 	s.prune(now)
 	out := Status{SchemaVersion: SchemaVersion, Model: Model, Mode: "observe", Identity: s.identity, Revision: s.snapshot.Revision, AsOf: s.snapshot.AsOf, EvaluatedAt: now, Entries: []EvaluatedEntry{}, Revocations: append([]Revocation{}, s.revocations...), ObservedMatches: s.observed}
+	out.SupportsEvidenceScope = true
+	out.SupportsRequestPolicy = true
+	if p := s.snapshot.RequestPolicy; p != nil {
+		out.RequestPolicyVersion = p.Version
+	}
 	out.SupportedModels = []string{Model, RelativeModel}
 	out.SnapshotMode = s.snapshot.Mode
 	if out.SnapshotMode == "" {
@@ -201,23 +220,27 @@ type Scope struct {
 	Chains                                 []string
 }
 type Decision struct {
-	SelectionComparison *SelectionComparison `json:"selection_comparison,omitempty"`
-	SchemaVersion       int                  `json:"schema_version"`
-	Event               string               `json:"event"`
-	At                  time.Time            `json:"at"`
-	CoreVersion         string               `json:"core_version"`
-	RuntimeID           string               `json:"runtime_id"`
-	ConfigurationID     string               `json:"configuration_id"`
-	Revision            uint64               `json:"revision"`
-	EntryID             string               `json:"entry_id"`
-	SourceIP            string               `json:"source_ip"`
-	Destination         string               `json:"destination"`
-	Network             string               `json:"network"`
-	Chains              []string             `json:"chains"`
-	EffectivePoints     float64              `json:"effective_points"`
-	Eligibility         string               `json:"eligibility"`
-	Applied             bool                 `json:"applied"`
-	WinnerRecheck       string               `json:"winner_recheck"`
+	RequestPolicyVersion string               `json:"request_policy_version,omitempty"`
+	RequestPurpose       string               `json:"request_purpose,omitempty"`
+	RequestFactor        float64              `json:"request_factor,omitempty"`
+	FlowID               string               `json:"flow_id,omitempty"`
+	SelectionComparison  *SelectionComparison `json:"selection_comparison,omitempty"`
+	SchemaVersion        int                  `json:"schema_version"`
+	Event                string               `json:"event"`
+	At                   time.Time            `json:"at"`
+	CoreVersion          string               `json:"core_version"`
+	RuntimeID            string               `json:"runtime_id"`
+	ConfigurationID      string               `json:"configuration_id"`
+	Revision             uint64               `json:"revision"`
+	EntryID              string               `json:"entry_id"`
+	SourceIP             string               `json:"source_ip"`
+	Destination          string               `json:"destination"`
+	Network              string               `json:"network"`
+	Chains               []string             `json:"chains"`
+	EffectivePoints      float64              `json:"effective_points"`
+	Eligibility          string               `json:"eligibility"`
+	Applied              bool                 `json:"applied"`
+	WinnerRecheck        string               `json:"winner_recheck"`
 }
 
 func (s *Store) Observe(scope Scope, now time.Time) *Decision {
