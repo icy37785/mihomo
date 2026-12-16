@@ -89,18 +89,20 @@ var (
 )
 
 type SmartOption struct {
-	ReconnectDownloadDegradation bool    `group:"reconnect-on-download-degradation,omitempty"`
-	PreserveActiveConnections    bool    `group:"preserve-active-connections,omitempty"`
-	PolicyPriority               string  `group:"policy-priority,omitempty"`
-	PrioritySortOnly             bool    `group:"policy-priority-sort-only,omitempty"`
-	UseLightGBM                  bool    `group:"uselightgbm,omitempty"`
-	CollectData                  bool    `group:"collectdata,omitempty"`
-	SampleRate                   float64 `group:"sample-rate,omitempty"`
-	PreferASN                    bool    `group:"prefer-asn,omitempty"`
-	Tolerance                    uint16  `group:"tolerance,omitempty"`
+	fallback                     *smartFallback `group:"-"`
+	ReconnectDownloadDegradation bool           `group:"reconnect-on-download-degradation,omitempty"`
+	PreserveActiveConnections    bool           `group:"preserve-active-connections,omitempty"`
+	PolicyPriority               string         `group:"policy-priority,omitempty"`
+	PrioritySortOnly             bool           `group:"policy-priority-sort-only,omitempty"`
+	UseLightGBM                  bool           `group:"uselightgbm,omitempty"`
+	CollectData                  bool           `group:"collectdata,omitempty"`
+	SampleRate                   float64        `group:"sample-rate,omitempty"`
+	PreferASN                    bool           `group:"prefer-asn,omitempty"`
+	Tolerance                    uint16         `group:"tolerance,omitempty"`
 }
 
 type Smart struct {
+	fallback *smartFallback
 	*GroupBase
 	store *smart.Store
 
@@ -234,6 +236,7 @@ func NewSmart(option GroupCommonOption, smartOption SmartOption, emptyFallback C
 		configName:                configName,
 		disableUDP:                option.DisableUDP,
 		preserveActiveConnections: smartOption.PreserveActiveConnections,
+		fallback:                  smartOption.fallback,
 		prioritySortOnly:          smartOption.PrioritySortOnly,
 		policyPriority:            make([]priorityRule, 0),
 		sampleRate:                1,
@@ -274,13 +277,19 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 	}
 	ctx, cancel := context.WithTimeout(ctx, C.DefaultTCPTimeout)
 	defer cancel()
+	if s.fallback != nil && s.selected.Load() == "" {
+		return withSmartFallback(ctx, s, metadata, func(first context.Context, m *C.Metadata) (C.Conn, error) { return s.dialSmartTCP(first, m, true) }, s.fallback.group.DialContext)
+	}
 	return s.dialSmartTCP(ctx, metadata, true)
 }
 
-func (s *Smart) dialSmartTCP(ctx context.Context, metadata *C.Metadata, initial bool) (C.Conn, error) {
+func (s *Smart) dialSmartTCP(ctx context.Context, metadata *C.Metadata, initial bool) (conn C.Conn, dialErr error) {
 	dialStarted := time.Now()
-	members := s.GetProxies(initial)
-	proxies, pinned, keepPin, cached, priority := s.selectCandidates(metadata, members, true)
+	members, pool := s.dialMembers(ctx, initial, false)
+	if len(pool) == 0 {
+		return nil, errSmartNoEligible
+	}
+	proxies, pinned, keepPin, cached, priority := s.selectCandidates(metadata, pool, true)
 	var flight *smartElection
 	var published bool
 	if !pinned && !priority.reselect && metadata.Type != C.INNER && s.selected.Load() == "" {
@@ -291,12 +300,24 @@ func (s *Smart) dialSmartTCP(ctx context.Context, metadata *C.Metadata, initial 
 			return nil, err
 		}
 		if flight != nil {
-			defer func() { s.finishElection(flight, published) }()
+			defer func() {
+				if a, _ := ctx.Value(smartAttemptKey{}).(*smartAttempts); a != nil && a.owner == s && s.fallback.dialFailed && dialErr != nil && ctx.Err() == nil && !errors.Is(dialErr, context.Canceled) && !tunnel.ShouldStopRetry(dialErr) && len(a.names) > 0 {
+					s.completeElection(flight, false, dialErr, a.names)
+				} else {
+					s.finishElection(flight, published)
+				}
+			}()
 		}
 		if retry {
-			members = s.GetProxies(false)
-			proxies, pinned, keepPin, cached, priority = s.selectCandidates(metadata, members, true)
+			members, pool = s.dialMembers(ctx, false, false)
+			if len(pool) == 0 {
+				return nil, errSmartNoEligible
+			}
+			proxies, pinned, keepPin, cached, priority = s.selectCandidates(metadata, pool, true)
 		}
+	}
+	if len(proxies) == 0 {
+		return nil, errSmartNoEligible
 	}
 	fixed := pinned && len(cached) == 0
 	if fixed {
@@ -304,11 +325,11 @@ func (s *Smart) dialSmartTCP(ctx context.Context, metadata *C.Metadata, initial 
 	}
 	recovered := !pinned && !priority.reselect && s.preferRecoveredExit(metadata, proxies)
 	var probe *smartRecoveryBatch
-	if ctx.Err() == nil && !fixed && len(proxies) == 1 {
+	if ctx.Err() == nil && !fixed && len(proxies) == 1 && !s.isBackup(ctx) {
 		probe = s.recoveryBatchForDial(s.floodKey(metadata), proxies[0].Name())
 	}
 	allow := initial && !fixed && !recovered && !priority.reselect && probe == nil && flight == nil && !s.suppressStats.Load()
-	choice := s.externalChoice(ctx, metadata, members, proxies, pinned && !keepPin, allow)
+	choice := s.externalChoice(ctx, metadata, pool, proxies, pinned && !keepPin, allow)
 	var outcome smartTCPDialOutcome
 	if probe == nil {
 		if choice.proxy != nil && !s.externalChoiceCurrent(choice, members) {
@@ -319,7 +340,7 @@ func (s *Smart) dialSmartTCP(ctx context.Context, metadata *C.Metadata, initial 
 			proxies = choice.withoutPreferred(proxies)
 		}
 		stages := s.tcpDialStages(ctx, metadata, proxies, pinned, priority.reselect)
-		if choice.proxy != nil && len(proxies) == 1 && len(stages) > 1 {
+		if (choice.proxy != nil || s.fallback != nil || s.isBackup(ctx)) && len(proxies) == 1 && len(stages) > 1 {
 			stages = stages[:1]
 		}
 		if flight != nil && len(stages) > 1 && len(proxies) > 1 && (s.prioritySortOnly || s.getPriorityFactor(proxies[0].Name()) == s.getPriorityFactor(proxies[1].Name())) {
@@ -337,6 +358,10 @@ func (s *Smart) dialSmartTCP(ctx context.Context, metadata *C.Metadata, initial 
 		}
 	} else {
 		result, backup, backupErr := s.dialWhileRecovering(ctx, metadata, proxies[0], time.Now(), probe)
+		s.notePrimaryAttempt(ctx, proxies[0])
+		if backup != nil {
+			s.notePrimaryAttempt(ctx, backup)
+		}
 		outcome = smartTCPDialOutcome{smartRecoveryDial: result, attempted: []C.Proxy{proxies[0]}}
 		if result.proxy != nil {
 			choice.attempted(result.proxy.Name(), result.elapsed, result.err)
@@ -415,13 +440,24 @@ func isSmartDeadline(err error) bool {
 }
 
 func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (pc C.PacketConn, err error) {
+	if s.fallback != nil && s.selected.Load() == "" {
+		ctx, cancel := context.WithTimeout(ctx, C.DefaultUDPTimeout)
+		defer cancel()
+		return withSmartFallback(ctx, s, metadata, s.listenPrimary, s.fallback.group.ListenPacketContext)
+	}
+	return s.listenPrimary(ctx, metadata)
+}
+func (s *Smart) listenPrimary(ctx context.Context, metadata *C.Metadata) (pc C.PacketConn, err error) {
 	var finalErr, dialErr error
 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	members := s.GetProxies(true)
-	proxies, pinned, keepPin, cached, _ := s.selectCandidates(metadata, members, false)
+	members, pool := s.dialMembers(ctx, true, true)
+	if len(pool) == 0 {
+		return nil, errSmartNoEligible
+	}
+	proxies, pinned, keepPin, cached, _ := s.selectCandidates(metadata, pool, false)
 	if len(proxies) == 0 {
 		return nil, fmt.Errorf("smart group %q has no UDP candidate: %w", s.Name(), C.ErrNotSupport)
 	}
@@ -429,7 +465,7 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 		return nil, fmt.Errorf("smart proxy %q does not support UDP: %w", proxies[0].Name(), C.ErrNotSupport)
 	}
 
-	choice := s.externalChoice(ctx, metadata, members, proxies, pinned && !keepPin, true)
+	choice := s.externalChoice(ctx, metadata, pool, proxies, pinned && !keepPin, true)
 	if choice.selection.Comparison != nil {
 		defer func() {
 			if err != nil {
@@ -440,6 +476,7 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 	if s.externalChoiceCurrent(choice, members) {
 		attempt, stop := context.WithTimeout(ctx, externalBudget(ctx))
 		start := time.Now()
+		s.notePrimaryAttempt(ctx, choice.proxy)
 		pc, err := listenSmartPacket(attempt, choice.proxy, metadata.Clone())
 		stop()
 		elapsed := time.Since(start).Milliseconds()
@@ -461,8 +498,11 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 		if current := s.GetProxies(false); !sameRecoveryMembers(current, members) || s.selected.Load() != "" {
 			choice.record(s, metadata, nil, "", errSmartRouteChanged)
 			choice = smartExternalChoice{}
-			members = current
-			proxies, pinned, keepPin, cached, _ = s.selectCandidates(metadata, members, false)
+			members, pool = s.dialMembers(ctx, false, true)
+			if len(pool) == 0 {
+				return nil, errSmartNoEligible
+			}
+			proxies, pinned, keepPin, cached, _ = s.selectCandidates(metadata, pool, false)
 			if len(proxies) == 0 || !proxies[0].SupportUDP() {
 				return nil, fmt.Errorf("smart group %q has no UDP candidate: %w", s.Name(), C.ErrNotSupport)
 			}
@@ -483,7 +523,7 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 		limit = maxSelected
 	}
 
-	singleProxyRetry := len(proxies) == 1 && choice.proxy == nil
+	singleProxyRetry := len(proxies) == 1 && choice.proxy == nil && s.fallback == nil && !s.isBackup(ctx)
 	deadline, hasDeadline := ctx.Deadline()
 
 	for i := 0; i < limit; i++ {
@@ -508,6 +548,7 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 				choice.startFallback()
 			}
 			start := time.Now()
+			s.notePrimaryAttempt(ctx, proxy)
 			pc, err = listenSmartPacket(ctxDial, proxy, metadata)
 			cancel()
 			connectTime := time.Since(start).Milliseconds()
@@ -954,6 +995,10 @@ func (s *Smart) MarshalJSON() ([]byte, error) {
 	}
 	if statistic.SmartTrafficObservationEnabled() || s.preserveActiveConnections && smartexternal.Default.Policy().Applied {
 		data["smart-feedback"] = s.feedback.summary()
+	}
+	if s.fallback != nil {
+		data["fallbackGroup"] = s.fallback.group.Name()
+		data["fallbackOn"] = s.fallback.on
 	}
 	return json.Marshal(data)
 }

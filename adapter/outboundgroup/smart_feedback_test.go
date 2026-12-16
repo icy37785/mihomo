@@ -355,3 +355,28 @@ func TestSmartFeedbackCalibration(t *testing.T) {
 	require.Equal(t, 1, d.windows)
 	require.Equal(t, float64(1024), d.rateSum)
 }
+
+func TestSmartTrialScheduleReceipt(t *testing.T) {
+	s := newTCPContractGroup(t, contractEchoProxy(t, "A"), contractEchoProxy(t, "B"))
+	m := withSmartReward(t, s, C.TCP, false)
+	q := smartexternal.RequestScope(t.Context(), m, s.Name())
+	for i := 0; i < 9; i++ {
+		smartexternal.Default.Selection(t.Context(), q, time.Now())
+	}
+	events := log.Subscribe()
+	defer log.UnSubscribe(events)
+	conn, err := s.DialContext(t.Context(), m)
+	require.NoError(t, err)
+	requireTCPContractPayload(t, conn, "B")
+	var d smartexternal.Decision
+	smartLogRecord(t, events, "SmartExternalReward", m.ObservationConfigurationID, &d)
+	cmp := d.SelectionComparison
+	require.NotNil(t, cmp)
+	require.True(t, cmp.Trial)
+	require.NotNil(t, cmp.TCPWait)
+	require.EqualValues(t, 2000, cmp.TCPWait.HeadStartMS)
+	require.NotNil(t, cmp.Weights)
+	require.Equal(t, 2, cmp.Weights.Candidates)
+	require.Equal(t, 1, cmp.Weights.NativeFirstWeightedRank)
+	require.Equal(t, "A", cmp.Weights.BeforeRepeatFirst)
+}

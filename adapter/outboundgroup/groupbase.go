@@ -120,6 +120,10 @@ func (gb *GroupBase) Touch() {
 }
 
 func (gb *GroupBase) GetProxies(touch bool) []C.Proxy {
+	return gb.groupProxies(touch, true)
+}
+
+func (gb *GroupBase) groupProxies(touch, substituteEmpty bool) []C.Proxy {
 	providerVersions := make([]uint32, len(gb.providers))
 	for i, pd := range gb.providers {
 		if touch { // touch first
@@ -235,6 +239,9 @@ func (gb *GroupBase) GetProxies(touch bool) []C.Proxy {
 	}
 
 	if len(proxies) == 0 {
+		if !substituteEmpty {
+			return nil
+		}
 		return []C.Proxy{gb.EmptyFallback()}
 	}
 

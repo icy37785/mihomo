@@ -190,6 +190,9 @@ func (s *Store) indexRoutes(now time.Time) {
 }
 
 type Selection struct {
+	epoch, udpOrder      uint64
+	hostKey              string
+	beforeRepeat         map[string]EvaluatedEntry
 	Comparison           *SelectionComparison
 	RequestPolicyVersion string
 	RequestPurpose       string
@@ -229,7 +232,7 @@ func (s *Store) SelectionWithInterval(ctx context.Context, q Scope, now time.Tim
 	}
 	key := routeKey(q.SourceIP, q.Host, q.Network, q.AddressFamily, q.Chains)
 	policy := s.snapshot.RequestPolicy
-	v := Selection{scope: q, Revision: s.snapshot.Revision}
+	v := Selection{epoch: s.feedbackEpoch, hostKey: normalizeHost(q.Host), scope: q, Revision: s.snapshot.Revision}
 	v.scope.Identity = s.identity
 	if policy != nil {
 		v.RequestPolicyVersion = policy.Version
@@ -252,7 +255,7 @@ func (s *Store) SelectionWithInterval(ctx context.Context, q Scope, now time.Tim
 		}
 		v.merge(e.Chains[0], s.evaluate(e, now))
 	}
-	s.considerScoped(&v, q, now)
+
 	if v.Entries == nil && policy == nil {
 		// Cold paths also get real trials. LocalClash owns any configured
 		// service mapping once a scoped traffic sample has been published.
@@ -265,9 +268,18 @@ func (s *Store) SelectionWithInterval(ctx context.Context, q Scope, now time.Tim
 		}
 		v.serviceKey = routeKey(q.SourceIP, service, q.Network, q.AddressFamily, q.Chains)
 	}
+	s.scheduleTrial(&v, now, interval)
+	s.proofs.expire(now)
+	s.considerScoped(&v, q, now)
+	return v
+}
+
+// Determine trial status before applying delivery-based discounts.
+func (s *Store) scheduleTrial(v *Selection, now time.Time, interval func(string) uint64) {
+	q, policy := v.scope, s.snapshot.RequestPolicy
 	state := s.trials[v.serviceKey]
 	if state == nil && len(s.trials) >= 8192 {
-		return v
+		return
 	}
 	if state == nil {
 		state = &trialState{tried: map[string]uint64{}}
@@ -291,17 +303,20 @@ func (s *Store) SelectionWithInterval(ctx context.Context, q Scope, now time.Tim
 			if guard == nil {
 				if len(s.trials) >= 8192 {
 					v.Trial = false
-					return v
+					return
 				}
 				guard = &trialState{tried: map[string]uint64{}}
 				s.trials[k] = guard
 			}
 		}
 		guard.lastUsed = now
+		if q.Network == "udp" {
+			s.udpOrder++
+			v.udpOrder = s.udpOrder
+		}
 		guard.trialSequence++
 		v.trialScope, v.trialSequence = guard, guard.trialSequence
 	}
-	return v
 }
 
 func (v *Selection) merge(node string, proof EvaluatedEntry) {
@@ -315,7 +330,7 @@ func (v *Selection) merge(node string, proof EvaluatedEntry) {
 	v.HasBonus = v.HasBonus || proof.EffectivePoints > 0
 }
 
-// 同一快照的衰减比例相同，每桶找到首条有效证据即可停止。
+// 桶内按原始分数降序。范围与复用折扣可能改变同一出口的最佳证据。
 func (s *Store) considerScoped(v *Selection, q Scope, now time.Time) {
 	if len(q.Chains) == 0 || len(s.scoped) == 0 {
 		return
@@ -348,12 +363,16 @@ func (s *Store) considerScoped(v *Selection, q Scope, now time.Time) {
 					}
 					continue
 				}
-				_, _, factor := evidenceScope(*e, q)
+				source, matched, factor := evidenceScope(*e, q, v.RequestPurpose)
+				raw := proof.EffectivePoints
 				proof.EffectivePoints *= factor
+				s.applyReuse(v, &proof, source, matched)
 				if chosen.ID == "" || evidencePrecedes(proof, chosen) {
 					chosen = proof
 				}
-				break
+				if chosen.EffectivePoints >= raw {
+					break
+				}
 			}
 		}
 		if chosen.ID != "" {
@@ -384,49 +403,87 @@ func evidencePrecedes(proof, old EvaluatedEntry) bool {
 // Reserve the least recently tried eligible alternative. Unsampled paths get
 // the first opportunity; the baseline still wins ordinary unscored requests.
 func (s *Store) Challenger(v Selection, ordered []string, incumbent string, now time.Time) string {
+	return s.ChallengerWithEndpoints(v, ordered, incumbent, now, nil).Name
+}
+
+type TrialChoice struct {
+	Name                   string
+	BeforeDeprioritization string
+	Deferred               int
+}
+
+type trialCandidate struct {
+	name                  string
+	last                  uint64
+	sampled, confirmation bool
+}
+
+func (c trialCandidate) precedes(other trialCandidate) bool {
+	if other.name == "" {
+		return true
+	}
+	if c.confirmation != other.confirmation {
+		return c.confirmation
+	}
+	if c.last != other.last {
+		return c.last < other.last
+	}
+	return !c.sampled && other.sampled
+}
+
+// A delayed candidate is still usable if every eligible alternative is delayed.
+// Within each tier the normal confirmation and rotation rules apply.
+func (s *Store) ChallengerWithEndpoints(v Selection, ordered []string, incumbent string, now time.Time, endpoints map[string]string) TrialChoice {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	state := s.trials[v.serviceKey]
-	if s.policyDisabled || !v.Trial || state == nil || v.trialScope == nil || s.trials[trialGroupKey(v.scope)] != v.trialScope || v.Revision != s.snapshot.Revision || !now.Before(s.snapshot.AsOf.Add(Lifetime)) {
-		return ""
+	groupKey := trialGroupKey(v.scope)
+	if s.policyDisabled || !v.Trial || state == nil || v.trialScope == nil || s.trials[groupKey] != v.trialScope || v.Revision != s.snapshot.Revision || !now.Before(s.snapshot.AsOf.Add(Lifetime)) {
+		return TrialChoice{}
 	}
-	var chosen string
-	var last uint64
-	var observed bool
-	var confirmation bool
+	// Compare both orders under one lock. Only the actual reservation can
+	// consume a confirmation or advance the rotation.
+	var baseline, available trialCandidate
+	deferred := 0
 	for _, name := range ordered {
-		if name == incumbent || now.Before(v.trialScope.dialResults[name].avoidUntil) {
-			continue
-		}
-		if e, ok := v.Entries[name]; ok && e.Eligibility != "eligible" {
-			continue
-		}
-		n := state.tried[name]
 		e, sampled := v.Entries[name]
-		confirm := sampled && e.ConfirmationFlow > state.confirmations[name]
-		if chosen == "" || (!confirmation && confirm) || (confirmation == confirm && (n < last || (n == last && observed && !sampled))) {
-			confirmation = confirm
-			observed = sampled
-			chosen = name
-			last = n
+		if name == incumbent || now.Before(v.trialScope.dialResults[name].avoidUntil) || (sampled && e.Eligibility != "eligible") {
+			continue
+		}
+		c := trialCandidate{name: name, last: state.tried[name], sampled: sampled, confirmation: sampled && e.ConfirmationFlow > state.confirmations[name]}
+		if c.precedes(baseline) {
+			baseline = c
+		}
+		if v.udpOrder != 0 && s.udpHistory[udpTrialKey{groupKey, endpoints[name]}].delayed(now) {
+			deferred++
+		} else if c.precedes(available) {
+			available = c
 		}
 	}
+	if available.name == "" {
+		available = baseline
+		deferred = 0
+	}
+	chosen := available.name
 	if chosen != "" {
-		state.tried[chosen] = v.Request
-		if confirmation {
+		state.tried[chosen] = state.requests
+		if available.confirmation {
 			if state.confirmations == nil {
 				state.confirmations = map[string]uint64{}
 			}
 			state.confirmations[chosen] = v.Entries[chosen].ConfirmationFlow
 		}
 	}
-	return chosen
+	return TrialChoice{Name: chosen, BeforeDeprioritization: baseline.name, Deferred: deferred}
 }
 
-func evidenceScope(e Entry, q Scope) (source, host bool, factor float64) {
+func evidenceScope(e Entry, q Scope, purpose string) (source, host bool, factor float64) {
 	source = e.SourceIP != "" && e.SourceIP == q.SourceIP
 	host = len(e.Hosts) == 1 && strings.EqualFold(strings.TrimSuffix(e.Hosts[0], "."), strings.TrimSuffix(q.Host, "."))
 	factor = 1
+	if e.EvidenceKind == "known_bandwidth" && purpose == "general" && q.SourceIP != "" && q.Host != "" && !source && !host {
+		factor = .25
+	}
 	if e.EvidenceKind == "unclassified_sustained" || e.EvidenceKind == "unclassified_distinct_flows" {
 		switch {
 		case source && host:
@@ -464,12 +521,15 @@ func (v Selection) PreferredEvidence(node string) *PreferredEvidence {
 	if !ok {
 		return nil
 	}
-	source, host, factor := evidenceScope(e.Entry, v.scope)
+	return v.evidence(e, v.Bonus(node))
+}
+func (v Selection) evidence(e EvaluatedEntry, points float64) *PreferredEvidence {
+	source, host, factor := evidenceScope(e.Entry, v.scope, v.RequestPurpose)
 	kind := e.EvidenceKind
 	if kind == "" {
 		kind = "legacy"
 	}
-	return &PreferredEvidence{EntryID: e.ID, Kind: kind, SameSource: source, SameHost: host, ScopeFactor: factor, EffectivePoints: v.Bonus(node)}
+	return &PreferredEvidence{EntryID: e.ID, Kind: kind, SameSource: source, SameHost: host, ScopeFactor: factor, EffectivePoints: points, Reuse: e.reuse}
 }
 
 // 按请求缩放额外加分，保留原始证据用于撤销与对照。

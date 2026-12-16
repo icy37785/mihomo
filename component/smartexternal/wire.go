@@ -22,6 +22,7 @@ type Identity struct {
 }
 
 type Entry struct {
+	ProofID          string    `json:"bandwidth_proof_id,omitempty"`
 	EvidenceKind     string    `json:"evidence_kind,omitempty"`
 	ConfirmationFlow uint64    `json:"confirmation_flow,omitempty"`
 	ID               string    `json:"id"`
@@ -69,12 +70,14 @@ type Snapshot struct {
 }
 
 type EvaluatedEntry struct {
+	reuse *ProofReuse
 	Entry
 	EffectivePoints float64 `json:"effective_points"`
 	Eligibility     string  `json:"eligibility"`
 }
 
 type Status struct {
+	SupportsProofID       bool   `json:"supports_bandwidth_proof_id,omitempty"`
 	SupportsEvidenceScope bool   `json:"supports_evidence_scope,omitempty"`
 	SupportsRequestPolicy bool   `json:"supports_request_policy,omitempty"`
 	RequestPolicyVersion  string `json:"request_policy_version,omitempty"`
@@ -108,17 +111,26 @@ func Invalidated(e Entry, r Revocation, now time.Time) bool {
 
 // 回退时保留原首选的证据身份，不携带取证客户端和域名。
 type PreferredEvidence struct {
-	EntryID         string  `json:"entry_id"`
-	Kind            string  `json:"kind"`
-	SameSource      bool    `json:"same_source"`
-	SameHost        bool    `json:"same_host"`
-	ScopeFactor     float64 `json:"scope_factor"`
-	EffectivePoints float64 `json:"effective_points"`
+	Reuse           *ProofReuse `json:"reuse,omitempty"`
+	EntryID         string      `json:"entry_id"`
+	Kind            string      `json:"kind"`
+	SameSource      bool        `json:"same_source"`
+	SameHost        bool        `json:"same_host"`
+	ScopeFactor     float64     `json:"scope_factor"`
+	EffectivePoints float64     `json:"effective_points"`
 }
 
 // SelectionComparison describes one decision using the candidates and cache
 // already inspected for this request. Rankings are pre-dial preferences.
 type SelectionComparison struct {
+	UDPPreferredID   string `json:"udp_preferred_id,omitempty"`
+	UDPWinnerID      string `json:"udp_winner_id,omitempty"`
+	UDPDeprioritized int    `json:"udp_deprioritized,omitempty"`
+	// The actual first choice after deprioritization is UDPPreferredID.
+	UDPFirstBeforeID string `json:"udp_first_before_id,omitempty"`
+
+	TCPWait                *TCPTrialWait      `json:"tcp_trial_wait,omitempty"`
+	Weights                *RankWeights       `json:"weights,omitempty"`
 	PreferredEvidence      *PreferredEvidence `json:"preferred_evidence,omitempty"`
 	FullRewardFirst        string             `json:"full_reward_first,omitempty"`
 	Trial                  bool               `json:"trial"`
@@ -134,4 +146,42 @@ type SelectionComparison struct {
 	FallbackElapsedMillis  *int64             `json:"fallback_elapsed_ms,omitempty"`
 	SelectionElapsedMillis *int64             `json:"selection_elapsed_ms,omitempty"`
 	CalibrationFactor      float64            `json:"calibration_factor,omitempty"`
+}
+
+// ProofReuse counts delivered ordinary preferences in the preceding 30s.
+// DestinationUses also requires the same source, purpose and destination.
+type ProofReuse struct {
+	ProofID         string  `json:"proof_id"`
+	Uses            int     `json:"prior_uses_30s"`
+	DestinationUses int     `json:"prior_destination_uses_30s"`
+	Factor          float64 `json:"factor"`
+}
+
+// RankWeights compares the same eligible policy tier before dialing. Ranks
+// are one-based, with the original order breaking ties in both rankings.
+type RankWeights struct {
+	Candidates              int                `json:"candidates"`
+	NativeFirst             float64            `json:"native_first_weight"`
+	NativeSecond            *float64           `json:"native_second_weight,omitempty"`
+	NativeLead              *float64           `json:"native_lead,omitempty"`
+	NativeFirstScore        float64            `json:"native_first_score"`
+	WeightedFirstNative     float64            `json:"weighted_first_native_weight"`
+	NativeGap               float64            `json:"native_gap"`
+	WeightedFirstScore      float64            `json:"weighted_first_score"`
+	WeightedFirstNativeRank int                `json:"weighted_first_native_rank"`
+	NativeFirstWeightedRank int                `json:"native_first_weighted_rank"`
+	BeforeRepeatFirst       string             `json:"before_repeat_first"`
+	BeforeRepeatNative      float64            `json:"before_repeat_native_weight"`
+	BeforeRepeatScore       float64            `json:"before_repeat_score"`
+	DisplacedEvidence       *PreferredEvidence `json:"displaced_evidence,omitempty"`
+}
+
+// TCPTrialWait describes the schedule chosen before dialing, not the
+// measured time at which a fallback started.
+type TCPTrialWait struct {
+	Samples     int   `json:"samples"`
+	RaceLosses  int   `json:"race_losses"`
+	Recheck     bool  `json:"recheck"`
+	CapMS       int64 `json:"cap_ms"`
+	HeadStartMS int64 `json:"head_start_ms"`
 }

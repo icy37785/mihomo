@@ -35,6 +35,10 @@ func (s *Store) ReloadPolicy() (Policy, error) {
 	case strings.TrimSpace(string(raw)) != "false":
 		err = fmt.Errorf("external reward policy must be a JSON boolean")
 	}
+	if !enabled {
+		s.resetFeedback()
+		s.udpHistory = nil
+	}
 	s.policyDisabled = !enabled
 	return Policy{Applied: enabled, Revision: s.snapshot.Revision}, err
 }

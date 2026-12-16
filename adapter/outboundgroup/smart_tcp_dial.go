@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/metacubex/mihomo/component/smartexternal"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/tunnel"
 )
@@ -70,7 +71,11 @@ func (s *Smart) raceTCPDial(ctx context.Context, metadata *C.Metadata, members, 
 	if choice.proxy != nil {
 		// 首选只获得先行时间，不缩短它的连接期限。普通候选仍按原批次启动。
 		wait := s.dialTimeout(metadata, choice.proxy, externalBudget(ctx))
-		if choice.calibration.HeadStartFactor > 0 {
+		if cmp := choice.selection.Comparison; cmp != nil && cmp.Trial {
+			deadline, _ := ctx.Deadline()
+			cmp.TCPWait = smartexternal.Default.PlanTCPTrial(choice.selection, choice.proxy.Name(), time.Now())
+			wait = cmp.TCPWait.Limit(time.Until(deadline) / 2)
+		} else if choice.calibration.HeadStartFactor > 0 {
 			wait = time.Duration(float64(wait) * choice.calibration.HeadStartFactor)
 		}
 		proxies = append([]C.Proxy{choice.proxy}, proxies...)
@@ -114,6 +119,7 @@ func (s *Smart) raceTCPDial(ctx context.Context, metadata *C.Metadata, members, 
 			target := metadata.Clone()
 			if !started[i] {
 				started[i] = true
+				s.notePrimaryAttempt(ctx, p)
 				outcome.attempted = append(outcome.attempted, p)
 			}
 			pending++

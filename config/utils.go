@@ -38,6 +38,11 @@ func proxyGroupsDagSort(groupsConfig []map[string]any) error {
 			return fmt.Errorf("ProxyGroup %s: %s", option.Name, err.Error())
 		}
 
+		// The sort uses a private decoded option. Never add the backup
+		// to the actual member list used by the parser.
+		if option.FallbackGroup != "" {
+			option.Proxies = append(append([]string(nil), option.Proxies...), option.FallbackGroup)
+		}
 		groupName := option.Name
 		if node, ok := graph[groupName]; ok {
 			if node.data != nil {

@@ -31,6 +31,8 @@ type GroupCommonOption struct {
 	Interval            int      `group:"interval,omitempty"`
 	TestTimeout         int      `group:"timeout,omitempty"`
 	MaxFailedTimes      int      `group:"max-failed-times,omitempty"`
+	FallbackGroup       string   `group:"fallback-group,omitempty"`
+	FallbackOn          []string `group:"fallback-on,omitempty"`
 	EmptyFallback       string   `group:"empty-fallback,omitempty"`
 	Lazy                bool     `group:"lazy,omitempty"`
 	DisableUDP          bool     `group:"disable-udp,omitempty"`
@@ -70,6 +72,10 @@ func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, provide
 	}
 
 	groupName := groupOption.Name
+	backup, err := parseSmartFallback(config, groupOption, proxyMap)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", groupName, err)
+	}
 
 	if groupOption.EmptyFallback == "" {
 		groupOption.EmptyFallback = "COMPATIBLE"
@@ -221,6 +227,7 @@ func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, provide
 		if err != nil {
 			return nil, err
 		}
+		opt.fallback = backup
 		return NewSmart(groupOption, opt, emptyFallback, providers)
 	default:
 		return nil, fmt.Errorf("%w: %s", errType, groupOption.Type)

@@ -52,6 +52,7 @@ type internalProxyState struct {
 }
 
 type Proxy struct {
+	udpTrialID string
 	C.ProxyAdapter
 	healthMu sync.Mutex
 	alive    atomic.Bool

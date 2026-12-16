@@ -16,6 +16,7 @@ import (
 )
 
 type smartExternalChoice struct {
+	endpoints        map[string]string
 	proxy            C.Proxy
 	selection        smartexternal.Selection
 	reason           string
@@ -84,7 +85,8 @@ func (s *Smart) rankExternal(c *smartExternalChoice, metadata *C.Metadata, membe
 			scores[name] = weights[i]
 		}
 	}
-	var unweighted, full, weighted string
+	var unweighted, full, weighted, before string
+	var beforeMax, second float64
 	var baseScore, fullScore, adjustedScore float64
 	for _, p := range candidates {
 		name := p.Name()
@@ -102,8 +104,15 @@ func (s *Smart) rankExternal(c *smartExternalChoice, metadata *C.Metadata, membe
 				score *= s.getPriorityFactor(name)
 			}
 		}
+		scores[name] = score
+		if raw := score * (1 + c.calibrated(selection.BeforeRepeatBonus(name))); before == "" || raw > beforeMax {
+			before, beforeMax = name, raw
+		}
 		if unweighted == "" || score > baseScore {
+			second = baseScore
 			unweighted, baseScore = name, score
+		} else if score > second {
+			second = score
 		}
 		if raw := score * (1 + selection.Entries[name].EffectivePoints); full == "" || raw > fullScore {
 			full, fullScore = name, raw
@@ -116,9 +125,19 @@ func (s *Smart) rankExternal(c *smartExternalChoice, metadata *C.Metadata, membe
 		return
 	}
 	name, reason := weighted, "relative_advantage"
+	var trial smartexternal.TrialChoice
 	if selection.Trial {
-		if challenger := smartexternal.Default.Challenger(*selection, ordered, incumbent.Name(), time.Now()); challenger != "" {
-			name, reason = challenger, "trial"
+		if udp {
+			c.endpoints = make(map[string]string, len(members))
+			for _, p := range members {
+				if ep, ok := p.(interface{ UDPTrialID() string }); ok {
+					c.endpoints[p.Name()] = ep.UDPTrialID()
+				}
+			}
+		}
+		trial = smartexternal.Default.ChallengerWithEndpoints(*selection, ordered, incumbent.Name(), time.Now(), c.endpoints)
+		if trial.Name != "" {
+			name, reason = trial.Name, "trial"
 		}
 	}
 	if name != incumbent.Name() && (reason == "trial" || (pinned || weighted != unweighted) && c.bonus(name) > 0) {
@@ -126,11 +145,59 @@ func (s *Smart) rankExternal(c *smartExternalChoice, metadata *C.Metadata, membe
 	} else {
 		name = incumbent.Name()
 	}
-	selection.Comparison = &smartexternal.SelectionComparison{Trial: c.reason == "trial", CacheState: "unknown", UnweightedFirst: unweighted, FullRewardFirst: full, WeightedFirst: weighted, RankChanged: unweighted != weighted, PreferredNode: name, NativePreferenceChange: "unknown"}
+	w := &smartexternal.RankWeights{
+		Candidates:              len(ordered),
+		NativeFirst:             baseScore,
+		WeightedFirstNative:     scores[weighted],
+		NativeGap:               baseScore - scores[weighted],
+		WeightedFirstScore:      adjustedScore,
+		WeightedFirstNativeRank: 1,
+		NativeFirstWeightedRank: 1,
+		BeforeRepeatFirst:       before,
+		BeforeRepeatNative:      scores[before],
+		BeforeRepeatScore:       beforeMax,
+		NativeFirstScore:        baseScore * (1 + c.bonus(unweighted)),
+		DisplacedEvidence: selection.DisplacedEvidence(before,
+			weighted),
+	}
+	if e := w.DisplacedEvidence; e != nil {
+		e.EffectivePoints = c.calibrated(e.EffectivePoints)
+	}
+	if len(ordered) > 1 {
+		lead := baseScore - second
+		w.NativeSecond, w.NativeLead = &second, &lead
+	}
+	seenNative, seenWeighted := false, false
+	for _, n := range ordered {
+		seenNative = seenNative || n == unweighted
+		seenWeighted = seenWeighted || n == weighted
+		if scores[n] > scores[weighted] || !seenWeighted && scores[n] == scores[weighted] {
+			w.WeightedFirstNativeRank++
+		}
+		if v := scores[n] * (1 + c.bonus(n)); v > w.NativeFirstScore || !seenNative && v == w.NativeFirstScore {
+			w.NativeFirstWeightedRank++
+		}
+	}
+	selection.Comparison = &smartexternal.SelectionComparison{
+		Weights:                w,
+		UDPFirstBeforeID:       c.endpoints[trial.BeforeDeprioritization],
+		UDPPreferredID:         c.endpoints[trial.Name],
+		UDPDeprioritized:       trial.Deferred,
+		Trial:                  c.reason == "trial",
+		CacheState:             "unknown",
+		UnweightedFirst:        unweighted,
+		FullRewardFirst:        full,
+		WeightedFirst:          weighted,
+		RankChanged:            unweighted != weighted,
+		PreferredNode:          name,
+		NativePreferenceChange: "unknown",
+	}
 }
 
 func (c *smartExternalChoice) bonus(node string) float64 {
-	points := c.selection.Bonus(node)
+	return c.calibrated(c.selection.Bonus(node))
+}
+func (c *smartExternalChoice) calibrated(points float64) float64 {
 	if c.calibration.RewardFactor > 0 {
 		points *= c.calibration.RewardFactor
 	}
@@ -209,6 +276,16 @@ func (c *smartExternalChoice) record(s *Smart, m *C.Metadata, conn C.Connection,
 	} else if c.selection.Revision != 0 {
 		if chain, ok := c.selection.ResolvedChain(node, conn.Chains(), s.Name()); ok {
 			d.Chains = chain
+			if cmp.Trial && c.proxy != nil {
+				cmp.UDPWinnerID = c.endpoints[node]
+				if m.NetWork == C.UDP {
+					smartexternal.Default.RecordUDPTrial(c.selection, cmp.UDPPreferredID, cmp.UDPWinnerID, cmp.FallbackReason, now)
+				} else {
+					smartexternal.Default.RecordTCPTrial(c.selection, cmp.PreferredNode, cmp.TCPWait, cmp.FallbackReason, now)
+				}
+			} else if c.reason == "relative_advantage" && c.proxy != nil {
+				smartexternal.Default.RecordProofUse(c.selection, cmp.PreferredNode, now)
+			}
 			if cmp.Trial && (node == cmp.PreferredNode || cmp.FallbackReason == "preferred_error") {
 				smartexternal.Default.RecordTrialDial(c.selection, cmp.PreferredNode, node == cmp.PreferredNode, now)
 			}

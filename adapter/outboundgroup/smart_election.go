@@ -14,7 +14,7 @@ const (
 	smartElectionMinBudget = 100 * time.Millisecond
 )
 
-// 每个组只保留短期异常目标。等待者不共享连接、失败或调用方的取消信号。
+// 每个组只保留短期异常目标。等待者不共享连接或调用方的取消信号。显式备援可复用本轮失败。
 type smartElections struct {
 	mu      sync.Mutex
 	entries *lru.LruCache[smartFloodKey, *smartElectionState]
@@ -28,9 +28,11 @@ type smartElectionState struct {
 }
 
 type smartElection struct {
-	state    *smartElectionState
-	done     chan struct{}
-	metadata *C.Metadata
+	failure   error
+	attempted map[string]bool
+	state     *smartElectionState
+	done      chan struct{}
+	metadata  *C.Metadata
 }
 
 func (e *smartElections) currentLocked(key smartFloodKey) *smartElectionState {
@@ -130,6 +132,12 @@ func (s *Smart) beginElection(ctx context.Context, m *C.Metadata, members []C.Pr
 	case <-s.ctx.Done():
 		err = s.ctx.Err()
 	case <-leader.done:
+		if a, _ := ctx.Value(smartAttemptKey{}).(*smartAttempts); a != nil && a.owner == s && leader.failure != nil {
+			for n := range leader.attempted {
+				a.names[n] = true
+			}
+			err = leader.failure
+		}
 	case <-timer.C:
 	}
 	e.mu.Lock()
@@ -140,6 +148,9 @@ func (s *Smart) beginElection(ctx context.Context, m *C.Metadata, members []C.Pr
 }
 
 func (s *Smart) finishElection(flight *smartElection, published bool) {
+	s.completeElection(flight, published, nil, nil)
+}
+func (s *Smart) completeElection(flight *smartElection, published bool, failure error, names map[string]bool) {
 	state := flight.state
 	m := flight.metadata
 	if published {
@@ -153,6 +164,7 @@ func (s *Smart) finishElection(flight *smartElection, published bool) {
 		return
 	}
 	state.leader = nil
+	flight.failure, flight.attempted = failure, names
 	if published {
 		state.publishedAt = time.Now()
 	}

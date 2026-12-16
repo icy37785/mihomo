@@ -1,6 +1,7 @@
 package smartexternal
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +21,11 @@ var Default = NewStore()
 
 // Snapshots are atomically replaced. Relative decisions are ephemeral.
 type Store struct {
+	udpHistory     map[udpTrialKey]udpTrialHistory
+	udpOrder       uint64
+	tcpHistory     map[tcpTrialKey]*tcpTrialHistory
+	proofs         proofHistory
+	feedbackEpoch  uint64
 	mu             sync.Mutex
 	policyDisabled bool
 	identity       Identity
@@ -44,7 +50,14 @@ func (s *Store) ResetConfiguration() {
 	s.observed = 0
 	s.routes = nil
 	s.scoped = nil
-	s.trials = nil
+	s.resetFeedback()
+}
+
+func (s *Store) resetFeedback() {
+	s.feedbackEpoch++
+	s.trials = make(map[string]*trialState)
+	s.proofs = proofHistory{}
+	s.tcpHistory = nil
 }
 
 func (s *Store) Replace(in Snapshot, now time.Time) error {
@@ -67,7 +80,14 @@ func (s *Store) Replace(in Snapshot, now time.Time) error {
 	}
 	ids := map[string]bool{}
 	scopes := map[string]bool{}
+	proofs := map[string]bool{}
 	for _, e := range in.Entries {
+		if e.ProofID != "" {
+			if _, err := hex.DecodeString(e.ProofID); err != nil || e.EvidenceKind == "" || len(e.ProofID) != 64 || strings.ToLower(e.ProofID) != e.ProofID || proofs[e.ProofID] {
+				return errors.New("invalid or duplicate external bandwidth proof ID")
+			}
+			proofs[e.ProofID] = true
+		}
 		switch e.EvidenceKind {
 		case "": // 旧发布端与中性条目。
 		case "known_bandwidth", "unclassified_sustained", "unclassified_distinct_flows":
@@ -118,6 +138,9 @@ func (s *Store) Replace(in Snapshot, now time.Time) error {
 	if err = json.Unmarshal(data, &owned); err != nil {
 		return err
 	}
+	if owned.Mode != "apply" {
+		s.resetFeedback()
+	}
 	s.snapshot = owned
 	s.indexRoutes(now)
 	return nil
@@ -153,6 +176,7 @@ func (s *Store) Status(now time.Time) Status {
 	defer s.mu.Unlock()
 	s.prune(now)
 	out := Status{SchemaVersion: SchemaVersion, Model: Model, Mode: "observe", Identity: s.identity, Revision: s.snapshot.Revision, AsOf: s.snapshot.AsOf, EvaluatedAt: now, Entries: []EvaluatedEntry{}, Revocations: append([]Revocation{}, s.revocations...), ObservedMatches: s.observed}
+	out.SupportsProofID = true
 	out.SupportsEvidenceScope = true
 	out.SupportsRequestPolicy = true
 	if p := s.snapshot.RequestPolicy; p != nil {

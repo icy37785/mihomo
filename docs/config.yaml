@@ -1780,6 +1780,8 @@ proxy-groups:
   # - name: "smart-auto"
   #   type: smart
   #   use: [provider1]
+  #   fallback-group: smart-all # 可选，须另行定义该 Smart 组，且不能列入本组成员
+  #   fallback-on: [no-eligible-candidate, dial-failed] # 与 fallback-group 配对，可单选
   #   policy-priority: "HK:2;JP:1"
   #   policy-priority-sort-only: true # 默认关闭；开启后倍率只影响排序，不强制按层抢回
   #   preserve-active-connections: true # 使用外部奖励的必要条件，本身不会启用奖励
