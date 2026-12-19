@@ -229,7 +229,7 @@ func (s *Smart) runRecoveryPreviewWave(preview *smartRecoveryPreview, target *C.
 			break
 		}
 		started := time.Now()
-		conn, err := sample.proxy.DialContext(preview.ctx, target.Clone())
+		conn, err := s.dialCandidate(preview.ctx, sample.proxy, target.Clone(), started)
 		if err != nil {
 			if conn != nil {
 				_ = conn.Close()
@@ -272,8 +272,10 @@ func (s *Smart) acceptRecoveryPreview(ctx context.Context, metadata *C.Metadata,
 	blocked := s.store.GetBlockedNodes(s.Name(), s.configName)
 	lookupTarget, extra := failLookupTargets(metadata, false)
 	failed, targetBlocked := s.store.GetHostStatus(s.Name(), s.configName, lookupTarget, int(s.hostFailLimit.Load()), extra...)
-	if blocked[name] || s.downloadCooling(metadata, name) || (failed[name] != 0 && (!targetBlocked || failed[name] == 1)) ||
-		s.exitWatch.Defer(metadata.WildcardTarget, name, time.Now(), smart.ProbeTimeout) || !offer.publish() {
+	id := routeID(offer.result.proxy)
+	failure := hostFailure(failed, name, id)
+	if blocked[id] || s.downloadCooling(metadata, id) || (failure != 0 && (!targetBlocked || failure == 1)) ||
+		s.exitWatch.Defer(metadata.WildcardTarget, id, time.Now(), smart.ProbeTimeout) || !offer.publish() {
 		return false
 	}
 	offer.preview.cancel()

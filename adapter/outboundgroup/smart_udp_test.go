@@ -28,6 +28,7 @@ func (p smartUDPTestProxy) ListenPacketContext(ctx context.Context, _ *C.Metadat
 
 type smartUDPTestConn struct{ C.PacketConn }
 
+func (smartUDPTestConn) Chains() C.Chain               { return nil }
 func (smartUDPTestConn) AppendToChains(C.ProxyAdapter) {}
 func (smartUDPTestConn) Close() error                  { return nil }
 

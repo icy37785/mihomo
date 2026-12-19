@@ -1,0 +1,291 @@
+package outboundgroup
+
+import (
+	"context"
+	"strings"
+	"time"
+
+	"github.com/metacubex/mihomo/common/lru"
+	"github.com/metacubex/mihomo/component/smartexternal"
+	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/tunnel/statistic"
+)
+
+// Scope video evidence by transport and CDN. The policy name also covers
+// connections for which the tunnel did not recover a hostname.
+func streamScope(m *C.Metadata) string {
+	if m.Type == C.INNER || m.DstPort != 443 {
+		return ""
+	}
+	if scope := smartMediaScope(m); scope != "" {
+		return scope
+	}
+	if strings.EqualFold(m.SmartBusiness, "YouTube") {
+		return "googlevideo.com"
+	}
+	return ""
+}
+
+type streamKey struct {
+	scope, id string
+	network   C.NetWork
+}
+
+func (s *Smart) streams() *lru.LruCache[streamKey, streamStatus] {
+	s.streamOnce.Do(func() {
+		s.streamCache = lru.New(lru.WithSize[streamKey, streamStatus](2048), lru.WithAge[streamKey, streamStatus](int64(streamMemory/time.Second)))
+	})
+	return s.streamCache
+}
+
+type streamSample struct {
+	firstUpload                  time.Time
+	slow, fast                   int
+	penalized, announced, silent bool
+}
+
+func (q *streamSample) observe(udp bool, now time.Time, up, down int64, rate float64, idle bool) string {
+	if q.silent {
+		return ""
+	}
+	if udp && up > 0 && down == 0 {
+		if q.firstUpload.IsZero() {
+			q.firstUpload = now
+		}
+		if up >= 2400 && now.Sub(q.firstUpload) >= 2*time.Second {
+			q.silent = true
+			return "media_udp_silent"
+		}
+	}
+	if idle {
+		q.slow, q.fast = 0, 0
+		return ""
+	}
+	if rate <= 0 {
+		return ""
+	}
+	if rate < 192*1024 {
+		q.slow++
+	} else {
+		q.slow = 0
+	}
+	if rate >= streamFastRate {
+		q.fast++
+	} else {
+		q.fast = 0
+	}
+	// Buffered playback can pause after a burst. Require a sustained drop
+	// before moving new requests away from an established fast transfer.
+	limit := 3
+	if q.announced && down >= 8<<20 {
+		limit = 8
+	}
+	if !q.penalized && q.slow >= limit && down >= 128<<10 {
+		q.penalized = true
+		return "media_slow"
+	}
+	if q.fast == 2 && q.penalized {
+		q.penalized = false
+		q.announced = true
+		return "media_recovered"
+	}
+	if q.fast == 2 && !q.announced {
+		q.announced = true
+		return "media_fast"
+	}
+	return ""
+}
+
+// The first real reply ends the trial immediately. Only a completed
+// association can contribute dial-time samples or sustained throughput.
+func (s *Smart) liveMediaReply(d *smartDelivery, now time.Time) {
+	if d == nil || d.stream == "" || d.EndpointID == "" || d.mixed.Load() || s.ctx.Err() != nil || s.selected.Load() != "" || d.ConfigurationID != smartexternal.Default.Identity().ConfigurationID {
+		return
+	}
+	s.streams().Compute(streamKey{d.stream, d.EndpointID, C.UDP}, func(v streamStatus, _ bool) (streamStatus, bool) {
+		v.mediaReply(d.started, now)
+		return v, false
+	})
+}
+
+// Called under the observer lock. A change only affects subsequent flows.
+func (o *smartDownloadObserver) observeStream(info *statistic.TrackerInfo, now time.Time, up, down int64, rate float64) {
+	d := o.delivery
+	if d == nil || d.stream == "" || d.mixed.Load() || o.group.ctx.Err() != nil || o.group.selected.Load() != "" || d.ConfigurationID != smartexternal.Default.Identity().ConfigurationID {
+		return
+	}
+	action := o.stream.observe(d.Network == "udp", now, up, down, rate, o.quality.start.IsZero())
+	if action == "" {
+		return
+	}
+	key := streamKey{d.stream, d.EndpointID, info.Metadata.NetWork}
+	s := o.group
+	invalidated := false
+	accepted := false
+	s.streams().Compute(key, func(v streamStatus, _ bool) (streamStatus, bool) {
+		accepted = v.live(action, d, now)
+		return v, false
+	})
+	if !accepted {
+		return
+	}
+	if (action == "media_udp_silent" || action == "media_slow") && len(d.winner) > 0 {
+		invalidated = s.store.InvalidateUnwrapResult(s.Name(), s.configName, d.cacheKey, d.winner)
+	}
+	if statistic.SmartTrafficObservationEnabled() {
+		logSmartDecision(map[string]any{"event": "smart_media_health", "flow_id": d.FlowID, "network": d.Network, "node": d.Node, "group": s.Name(), "health_action": action, "downloaded_bytes": down, "uploaded_bytes": up, "download_bytes_per_second": rate, "cache_invalidated": invalidated})
+	}
+}
+
+func (s *Smart) streamCandidates(m *C.Metadata, all, pool []C.Proxy, now time.Time) []C.Proxy {
+	scope := streamScope(m)
+	if scope == "" && m.NetWork == C.UDP && m.Type != C.INNER && s.adaptive == nil {
+		scope = "udp:" + businessScope(m)
+	}
+	if scope == "" || s.selected.Load() != "" || len(pool) < 2 {
+		return pool
+	}
+	ids := s.routes(all).ids
+	var kept []C.Proxy
+	for i, p := range pool {
+		v, _ := s.streams().Get(streamKey{scope, ids[p.Name()], m.NetWork})
+		if v.avoided(now) || m.NetWork == C.UDP && now.Before(v.pendingUntil) && v.score(now) == 0 {
+			if kept == nil {
+				kept = make([]C.Proxy, i, len(pool))
+				copy(kept, pool[:i])
+			}
+		} else if kept != nil {
+			kept = append(kept, p)
+		}
+	}
+	if len(kept) == 0 || len(s.eligibleMembers(m, kept, m.NetWork == C.UDP)) == 0 {
+		return pool
+	}
+	return kept
+}
+
+// A measured video path can replace an unproven winner within its priority
+// tier. Keep the original candidates available if it stalls.
+func (s *Smart) preferStream(m *C.Metadata, pool, selected []C.Proxy, pinned bool) ([]C.Proxy, bool) {
+	return s.preferStreamAudited(m, pool, selected, pinned, nil)
+}
+func (s *Smart) preferStreamAudited(m *C.Metadata, pool, selected []C.Proxy, pinned bool, audit *streamAudit) ([]C.Proxy, bool) {
+	scope := streamScope(m)
+	if scope == "" || len(selected) == 0 || len(pool) < 2 || s.selected.Load() != "" || s.adaptive != nil {
+		return selected, false
+	}
+	now := time.Now()
+	all := s.GetProxies(false)
+	ids := s.routes(all).ids
+	score := func(p C.Proxy) float64 {
+		v, _ := s.streams().Get(streamKey{scope, ids[p.Name()], m.NetWork})
+		return v.score(now)
+	}
+	native := score(selected[0])
+	best := native
+	var winner C.Proxy
+	tier := s.getPriorityFactor(selected[0].Name())
+	var eligible map[string]C.Proxy
+	var reasons map[string]string
+	if audit != nil {
+		reasons = make(map[string]string)
+	}
+	// Resolve ties in native rank order, including when the cached exit failed.
+	candidates := pool
+	if native < 0 && len(selected) > 1 {
+		candidates = append(selected[:len(selected):len(selected)], pool...)
+	}
+	for _, p := range candidates {
+		value := score(p)
+		name := p.Name()
+		reason := ""
+		switch {
+		case value < 0:
+			reason = "recent_failure"
+		case value <= best:
+			reason = "lower_or_equal_score"
+		case s.getPriorityFactor(name) != tier:
+			reason = "priority"
+		case s.businessHealth().delayed(all, p, now):
+			reason = "dial_cooldown"
+		default:
+			if eligible == nil {
+				eligible = s.eligibleWithReasons(m, s.downloadCandidates(m, pool), m.NetWork == C.UDP, nil, reasons)
+			}
+			if eligible[name] == nil {
+				reason = reasons[name]
+				if reason == "" {
+					reason = "download_cooldown"
+				}
+			} else {
+				winner, best = p, value
+				reason = "outranked"
+			}
+		}
+		if audit != nil {
+			audit.reasons[name] = reason
+		}
+	}
+	if winner == nil {
+		return selected, false
+	}
+	// Occasionally keep an uncached, healthy native pick. Do not disturb
+	// a reusable cache, or turn a recently failing path into a trial.
+	if !pinned && native == 0 && best > 1 {
+		explore := false
+		s.streams().Compute(streamKey{scope, ids[winner.Name()], m.NetWork}, func(v streamStatus, found bool) (streamStatus, bool) {
+			if !found || v.score(now) <= native {
+				explore = true
+				return v, !found
+			}
+			v.promotions = (v.promotions + 1) % 10
+			explore = v.promotions == 0
+			return v, false
+		})
+		if explore {
+			if audit != nil {
+				audit.reasons[winner.Name()] = "exploration"
+			}
+			return selected, false
+		}
+	}
+	if audit != nil {
+		audit.reasons[winner.Name()] = "reordered_after_media"
+	}
+	return preferProxy(selected, winner), true
+}
+
+func preferProxy(selected []C.Proxy, winner C.Proxy) []C.Proxy {
+	ranked := []C.Proxy{winner}
+	for _, candidate := range selected {
+		if candidate.Name() != winner.Name() && len(ranked) < maxSelected {
+			ranked = append(ranked, candidate)
+		}
+	}
+	return ranked
+}
+
+func (s *Smart) mediaTCPWait(ctx context.Context, m *C.Metadata, p C.Proxy, audit map[string]int) time.Duration {
+	scope := streamScope(m)
+	if scope == "" || m.NetWork != C.TCP || s.selected.Load() != "" || s.adaptive != nil || s.isBackup(ctx) {
+		return 0
+	}
+	v, ok := s.streams().Get(streamKey{scope, routeID(p), C.TCP})
+	score := v.score(time.Now())
+	if audit != nil {
+		audit["media_tcp_score_x100"] = int(score * 100)
+		if !ok {
+			audit["media_tcp_no_history"] = 1
+		}
+	}
+	if score <= 1 {
+		return 0
+	}
+	// Only completed high-throughput evidence earns extra time. Failures
+	// immediately revoke that evidence through streamStatus.score.
+	wait := time.Duration(350+50*score) * time.Millisecond
+	if deadline, ok := ctx.Deadline(); ok && wait > time.Until(deadline)/3 {
+		return time.Until(deadline) / 3
+	}
+	return wait
+}

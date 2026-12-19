@@ -16,6 +16,8 @@ import (
 )
 
 type smartExternalChoice struct {
+	audit            map[string]int
+	routes           *smartMemberIndex
 	endpoints        map[string]string
 	proxy            C.Proxy
 	selection        smartexternal.Selection
@@ -44,7 +46,7 @@ func (s *Smart) externalChoice(ctx context.Context, m *C.Metadata, members, nati
 		}
 	}
 	// 观测原生样本作对照，不重复消费探索次数，也不改变普通选路。
-	if c.selection.Comparison == nil && (statistic.SmartTrafficObservationEnabled() || c.selection.RequestPolicyVersion != "") {
+	if c.selection.Comparison == nil {
 		name := native[0].Name()
 		c.selection.Comparison = &smartexternal.SelectionComparison{PreferredNode: name, UnweightedFirst: name, WeightedFirst: name, CacheState: "unknown", NativePreferenceChange: "unknown"}
 	}
@@ -55,6 +57,27 @@ func (s *Smart) externalChoice(ctx context.Context, m *C.Metadata, members, nati
 		}
 	}
 	if cmp := c.selection.Comparison; cmp != nil {
+		if s.adaptive == nil {
+			for _, p := range native {
+				if p.Name() == cmp.PreferredNode {
+					cmp.PreferredEndpointID = routeID(p)
+					break
+				}
+			}
+			if c.proxy != nil && c.proxy.Name() == cmp.PreferredNode {
+				cmp.PreferredEndpointID = routeID(c.proxy)
+			}
+		} else if s.adaptive != nil {
+			snap := s.routes(s.GetProxies(false))
+			if m.SmartRouteScope == snap.generation()+"-"+smartRequestPurpose(m) {
+				c.routes = snap
+				cmp.PreferredEndpointID = snap.ids[cmp.PreferredNode]
+				for _, p := range members {
+					cmp.CandidateNodes = append(cmp.CandidateNodes, p.Name())
+					cmp.CandidateEndpointIDs = append(cmp.CandidateEndpointIDs, snap.ids[p.Name()])
+				}
+			}
+		}
 		if pinned {
 			cmp.CacheState, cmp.CachedNode, cmp.NativePreferenceChange = "reusable", native[0].Name(), "same"
 			if cmp.PreferredNode != cmp.CachedNode {
@@ -74,7 +97,7 @@ func (s *Smart) rankExternal(c *smartExternalChoice, metadata *C.Metadata, membe
 	selection := &c.selection
 	udp := metadata.NetWork == C.UDP
 	members = s.downloadCandidates(metadata, members)
-	names, weights := s.freshCandidateNames(metadata.SmartTarget, udp)
+	names, weights := s.rankedNames(metadata, udp, members)
 	candidates, _ := s.filterProxies(metadata, metadata.WildcardTarget, names, weights, members, len(members), udp, nil)
 	eligible := s.eligibleMembers(metadata, members, udp)
 	tier := s.getPriorityFactor(incumbent.Name())
@@ -90,7 +113,7 @@ func (s *Smart) rankExternal(c *smartExternalChoice, metadata *C.Metadata, membe
 	var baseScore, fullScore, adjustedScore float64
 	for _, p := range candidates {
 		name := p.Name()
-		if eligible[name] == nil || p.Type() < C.Shadowsocks && p.Type() != C.Compatible || !s.prioritySortOnly && s.getPriorityFactor(name) != tier || s.exitWatch.Suspected(metadata.WildcardTarget, name) {
+		if eligible[name] == nil || p.Type() < C.Shadowsocks && p.Type() != C.Compatible || !s.prioritySortOnly && s.getPriorityFactor(name) != tier || s.exitWatch.Suspected(metadata.WildcardTarget, routeID(p)) {
 			continue
 		}
 		score, known := scores[name]
@@ -246,7 +269,9 @@ func (c *smartExternalChoice) record(s *Smart, m *C.Metadata, conn C.Connection,
 	reason := "native"
 	if err != nil {
 		reason = "dial_failed"
-		if errors.Is(err, context.Canceled) {
+		if errors.Is(err, errSmartRetryBudget) {
+			reason = "budget_retry"
+		} else if errors.Is(err, context.Canceled) {
 			reason = "canceled"
 		} else if isSmartDeadline(err) {
 			reason = "deadline"
@@ -266,8 +291,11 @@ func (c *smartExternalChoice) record(s *Smart, m *C.Metadata, conn C.Connection,
 	} else if c.proxy != nil {
 		reason = c.reason
 	}
+	var confirmUDP func(time.Time)
 	d := c.selection.Receipt(node, reason, now)
 	d.FlowID = c.flowID
+	d.CandidateAudit = c.audit
+	d.RequestID, d.Attempt = m.SmartRequestID, m.SmartAttempt
 	d.EffectivePoints = c.bonus(node)
 	if conn == nil {
 		d.Event = "external_reward_failed"
@@ -279,7 +307,7 @@ func (c *smartExternalChoice) record(s *Smart, m *C.Metadata, conn C.Connection,
 			if cmp.Trial && c.proxy != nil {
 				cmp.UDPWinnerID = c.endpoints[node]
 				if m.NetWork == C.UDP {
-					smartexternal.Default.RecordUDPTrial(c.selection, cmp.UDPPreferredID, cmp.UDPWinnerID, cmp.FallbackReason, now)
+					confirmUDP = smartexternal.Default.RecordUDPTrial(c.selection, cmp.UDPPreferredID, cmp.UDPWinnerID, cmp.FallbackReason, now)
 				} else {
 					smartexternal.Default.RecordTCPTrial(c.selection, cmp.PreferredNode, cmp.TCPWait, cmp.FallbackReason, now)
 				}
@@ -309,15 +337,23 @@ func (c *smartExternalChoice) record(s *Smart, m *C.Metadata, conn C.Connection,
 	if d.RequestPurpose == "" {
 		d.RequestPurpose = smartRequestPurpose(m)
 	}
+	if c.routes != nil && conn != nil {
+		cmp.DeliveredEndpointID = c.routes.ids[node]
+	}
 	if c.selection.Revision != 0 {
 		smartLogExternalDecision(d)
-	} else {
+	} else if statistic.SmartTrafficObservationEnabled() {
 		logSmartDecision(d)
 	}
 	if err != nil || d.WinnerRecheck == "chain_mismatch" {
 		return nil
 	}
-	return newSmartDelivery(d, node)
+	delivery := newSmartDelivery(d, node)
+	delivery.confirmUDP = confirmUDP
+	delivery.EndpointID = cmp.DeliveredEndpointID
+	delivery.service = m.SmartService
+	delivery.started = c.started
+	return delivery
 }
 
 func (c *smartExternalChoice) isExternal(p C.Proxy) bool {
@@ -344,7 +380,7 @@ func (s *Smart) acceptExternal(c *smartExternalChoice, m *C.Metadata, members []
 		return false
 	}
 	name := c.proxy.Name()
-	if s.eligibleMembers(m, s.downloadCandidates(m, members), m.NetWork == C.UDP)[name] == nil || s.exitWatch.Suspected(m.WildcardTarget, name) {
+	if s.eligibleMembers(m, s.downloadCandidates(m, members), m.NetWork == C.UDP)[name] == nil || s.exitWatch.Suspected(m.WildcardTarget, routeID(c.proxy)) {
 		c.preferredOutcome = "preferred_ineligible"
 		return false
 	}

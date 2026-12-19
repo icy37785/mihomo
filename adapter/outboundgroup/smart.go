@@ -89,6 +89,7 @@ var (
 )
 
 type SmartOption struct {
+	AdaptivePoolSize             int            `group:"adaptive-pool-size,omitempty"`
 	fallback                     *smartFallback `group:"-"`
 	ReconnectDownloadDegradation bool           `group:"reconnect-on-download-degradation,omitempty"`
 	PreserveActiveConnections    bool           `group:"preserve-active-connections,omitempty"`
@@ -102,7 +103,12 @@ type SmartOption struct {
 }
 
 type Smart struct {
-	fallback *smartFallback
+	streamOnce     sync.Once
+	streamCache    *lru.LruCache[streamKey, streamStatus]
+	connectOnce    sync.Once
+	connectWindows *lru.LruCache[string, connectWindow]
+	adaptive       *adaptivePool
+	fallback       *smartFallback
 	*GroupBase
 	store *smart.Store
 
@@ -148,6 +154,8 @@ type Smart struct {
 	suppressLast  atomic.Int64
 	floodRetries  smartFloodRetries
 	elections     smartElections
+	dialHealth    smartDialHealth
+	races         tcpRaceLoad
 	feedback      smartFeedback
 
 	probeThrottle        smart.ProbeThrottle
@@ -214,6 +222,9 @@ func NewSmart(option GroupCommonOption, smartOption SmartOption, emptyFallback C
 	if smartOption.ReconnectDownloadDegradation && !smartOption.PreserveActiveConnections {
 		return nil, errors.New("reconnect-on-download-degradation requires preserve-active-connections")
 	}
+	if smartOption.AdaptivePoolSize < 0 || smartOption.AdaptivePoolSize > maxSelected {
+		return nil, fmt.Errorf("adaptive-pool-size must be between 0 and %d", maxSelected)
+	}
 	configFile := C.Path.Config()
 	configName := strings.TrimSuffix(filepath.Base(configFile), filepath.Ext(configFile))
 
@@ -248,6 +259,10 @@ func NewSmart(option GroupCommonOption, smartOption SmartOption, emptyFallback C
 		lossSampler:               tcpstats.NewLossSampler(),
 	}
 
+	if smartOption.AdaptivePoolSize > 0 {
+		s.adaptive = newAdaptivePool(smartOption.AdaptivePoolSize)
+		s.linkAdaptiveBackup()
+	}
 	s.hostFailLimit.Store(int32(s.maxFailedTimes))
 	s.testUrlHost = testUrlHostOf(s.testUrl)
 
@@ -284,12 +299,15 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 }
 
 func (s *Smart) dialSmartTCP(ctx context.Context, metadata *C.Metadata, initial bool) (conn C.Conn, dialErr error) {
+	smartexternal.MarkSmart(ctx)
 	dialStarted := time.Now()
-	members, pool := s.dialMembers(ctx, initial, false)
+	members, pool := s.dialMembers(ctx, metadata, initial, false)
+	beforeRetry := len(pool)
+	pool = s.retryPool(ctx, metadata, pool)
 	if len(pool) == 0 {
 		return nil, errSmartNoEligible
 	}
-	proxies, pinned, keepPin, cached, priority := s.selectCandidates(metadata, pool, true)
+	proxies, pinned, keepPin, cached, priority := s.dialCandidates(ctx, metadata, pool, true)
 	var flight *smartElection
 	var published bool
 	if !pinned && !priority.reselect && metadata.Type != C.INNER && s.selected.Load() == "" {
@@ -309,11 +327,13 @@ func (s *Smart) dialSmartTCP(ctx context.Context, metadata *C.Metadata, initial 
 			}()
 		}
 		if retry {
-			members, pool = s.dialMembers(ctx, false, false)
+			members, pool = s.dialMembers(ctx, metadata, false, false)
+			beforeRetry = len(pool)
+			pool = s.retryPool(ctx, metadata, pool)
 			if len(pool) == 0 {
 				return nil, errSmartNoEligible
 			}
-			proxies, pinned, keepPin, cached, priority = s.selectCandidates(metadata, pool, true)
+			proxies, pinned, keepPin, cached, priority = s.dialCandidates(ctx, metadata, pool, true)
 		}
 	}
 	if len(proxies) == 0 {
@@ -323,13 +343,81 @@ func (s *Smart) dialSmartTCP(ctx context.Context, metadata *C.Metadata, initial 
 	if fixed {
 		cached, _ = s.store.GetUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata))
 	}
+	business := !fixed && metadata.Type != C.INNER && !priority.reselect
+	if business && s.businessHealth().delayed(members, proxies[0], time.Now()) && pinned && !keepPin {
+		if alternatives := s.cachedAlternates(ctx, metadata, members, pool, proxies[0], &smartExternalChoice{}); len(alternatives) > 0 {
+			proxies = append(proxies[:1:1], alternatives...)
+			pinned = false
+		}
+	}
+	if business {
+		proxies = s.orderBusinessTCP(ctx, members, proxies)
+	}
+	var plan deliveryPlan
+	var pending *pendingDelivery
+	var spread C.Proxy
+	var prior int
+	ordinary := business && s.adaptive == nil && s.fallback == nil && !s.isBackup(ctx)
+	if business && !keepPin && s.adaptive == nil && len(pool) > 1 {
+		plan = s.planDelivery(ctx, metadata, members, pool, proxies[0])
+		pool = plan.candidates(pool)
+		proxies = plan.candidates(proxies)
+		if better := plan.preferred; better != nil {
+			proxies = preferProxy(proxies, better)
+			pinned = false
+		}
+	}
+	if ordinary && !keepPin && len(pool) > 1 && canSpreadDelivery(metadata) && s.selected.Load() == "" {
+		pending, spread, prior = s.reserveDelivery(ctx, metadata, members, pool, proxies[0])
+		defer func() { pending.release() }()
+		if spread != nil {
+			// Give the alternate a head start with the same lazy backup path as
+			// a cache hit. Its temporary preference must not replace the winner.
+			proxies = []C.Proxy{spread}
+			pinned, keepPin = false, true
+		}
+	}
+	initialCount := len(proxies)
+	if ordinary && len(proxies) > 1 {
+		proxies = distinctTCPRoutes(s.routes(members).ids, proxies)
+	}
 	recovered := !pinned && !priority.reselect && s.preferRecoveredExit(metadata, proxies)
 	var probe *smartRecoveryBatch
-	if ctx.Err() == nil && !fixed && len(proxies) == 1 && !s.isBackup(ctx) {
+	// Legacy recovery races can dial outside the adaptive candidate set.
+	if spread == nil && s.adaptive == nil && len(pool) == len(members) && ctx.Err() == nil && !fixed && len(proxies) == 1 && !s.isBackup(ctx) {
 		probe = s.recoveryBatchForDial(s.floodKey(metadata), proxies[0].Name())
 	}
-	allow := initial && !fixed && !recovered && !priority.reselect && probe == nil && flight == nil && !s.suppressStats.Load()
+	allow := spread == nil && initial && !fixed && !recovered && !priority.reselect && probe == nil && flight == nil && !s.suppressStats.Load()
 	choice := s.externalChoice(ctx, metadata, pool, proxies, pinned && !keepPin, allow)
+	if choice.flowID != "" && statistic.SmartTrafficObservationEnabled() {
+		priority.media.log(choice.flowID, s.Name(), choice.selection.Comparison.PreferredNode)
+		choice.audit = map[string]int{"members": len(members), "pool": beforeRetry, "after_retry": len(pool), "selected": len(proxies)}
+		if prior > 0 {
+			choice.audit["pending_first_response"] = prior
+		}
+		if spread != nil {
+			choice.audit["delivery_spread"] = 1
+		}
+		if initialCount > len(proxies) {
+			choice.audit["initial_aliases"] = initialCount - len(proxies)
+		}
+		if pinned {
+			choice.audit["pinned"] = 1
+		}
+		if keepPin {
+			choice.audit["keep_pin"] = 1
+		}
+		if n := len(plan.deferred); n > 0 {
+			choice.audit["delivery_deferred"] = n
+		}
+		if plan.preferred != nil {
+			choice.audit["reliability_promoted"] = 1
+		}
+		if probe != nil {
+			choice.audit["recovery"] = 1
+		}
+		ctx = context.WithValue(ctx, dialTraceKey{}, dialTrace{choice.flowID, choice.started})
+	}
 	var outcome smartTCPDialOutcome
 	if probe == nil {
 		if choice.proxy != nil && !s.externalChoiceCurrent(choice, members) {
@@ -339,15 +427,44 @@ func (s *Smart) dialSmartTCP(ctx context.Context, metadata *C.Metadata, initial 
 		if choice.proxy != nil {
 			proxies = choice.withoutPreferred(proxies)
 		}
-		stages := s.tcpDialStages(ctx, metadata, proxies, pinned, priority.reselect)
+		// A soft skip protects the stored winner, not the replacement dial.
+		serial := spread != nil || pinned && !keepPin
+		stages := s.tcpDialStages(ctx, metadata, proxies, serial, priority.reselect)
 		if (choice.proxy != nil || s.fallback != nil || s.isBackup(ctx)) && len(proxies) == 1 && len(stages) > 1 {
 			stages = stages[:1]
 		}
-		if flight != nil && len(stages) > 1 && len(proxies) > 1 && (s.prioritySortOnly || s.getPriorityFactor(proxies[0].Name()) == s.getPriorityFactor(proxies[1].Name())) {
+		var mediaWait time.Duration
+		if business && choice.proxy == nil && !keepPin && !recovered && len(proxies) > 0 {
+			mediaWait = s.mediaTCPWait(ctx, metadata, proxies[0], choice.audit)
+		}
+		if mediaWait <= 0 && flight != nil && len(stages) > 1 && len(proxies) > 1 && (s.prioritySortOnly || s.getPriorityFactor(proxies[0].Name()) == s.getPriorityFactor(proxies[1].Name())) {
 			stages = stages[1:]
 			stages[0].begin = 0
 		}
-		outcome = s.raceTCPDial(ctx, metadata, members, proxies, stages, !pinned && len(proxies) > 1, &choice)
+		hedge := business && len(proxies) == 1 && len(pool) > 1 && (serial || choice.proxy == nil && s.adaptive == nil && s.fallback == nil && !s.isBackup(ctx) && metadata.SmartAttempt > 0)
+		if hedge {
+			first := proxies[0]
+			deadline, _ := ctx.Deadline()
+			wait := s.hedgeDelay(metadata, first)
+			if half := time.Until(deadline) / 2; wait > half {
+				wait = half
+			}
+			stages = stages[:1]
+			stages[0].wait = wait
+			stages = append(stages, smartTCPDialStage{reserve: func() []C.Proxy { return s.cachedAlternates(ctx, metadata, members, pool, first, &choice) }})
+		}
+		if mediaWait > 0 && len(stages) > 1 && stages[0].end == 1 {
+			if stages[0].wait < mediaWait {
+				stages[0].wait = mediaWait
+			}
+			if choice.audit != nil {
+				choice.audit["media_head_start_ms"] = int(stages[0].wait.Milliseconds())
+			}
+		}
+		if hedge && choice.audit != nil {
+			choice.audit["hedge_ms"] = int(stages[0].wait.Milliseconds())
+		}
+		outcome = s.raceTCPDial(ctx, metadata, members, pool, proxies, stages, hedge || !serial && len(proxies) > 1, &choice)
 		if initial && choice.proxy != nil && ctx.Err() == nil && (s.selected.Load() != "" || !sameRecoveryMembers(s.GetProxies(false), members)) {
 			if outcome.conn != nil {
 				_ = outcome.conn.Close()
@@ -363,23 +480,35 @@ func (s *Smart) dialSmartTCP(ctx context.Context, metadata *C.Metadata, initial 
 			s.notePrimaryAttempt(ctx, backup)
 		}
 		outcome = smartTCPDialOutcome{smartRecoveryDial: result, attempted: []C.Proxy{proxies[0]}}
+		if backup != nil {
+			outcome.attempted = append(outcome.attempted, backup)
+		}
 		if result.proxy != nil {
+			if backup == nil && result.proxy.Name() != proxies[0].Name() {
+				outcome.attempted = append(outcome.attempted, result.proxy)
+			}
 			choice.attempted(result.proxy.Name(), result.elapsed, result.err)
 		}
 		if result.err != nil {
 			outcome.failures = append(outcome.failures, result.err)
 			if backup != nil && backupErr != nil {
-				outcome.attempted = append(outcome.attempted, backup)
 				outcome.failures = append(outcome.failures, backupErr)
 			}
 		}
 	}
 
+	if choice.audit != nil {
+		choice.audit["attempted"] = len(outcome.attempted)
+	}
 	if outcome.err == nil {
 		if err := ctx.Err(); err != nil {
 			_ = outcome.conn.Close()
 			outcome.err = err
 		} else {
+			if !fixed && metadata.Type != C.INNER && !N.NeedHandshake(outcome.conn) && sameRecoveryMembers(s.GetProxies(false), members) {
+				s.businessHealth().record(members, outcome.proxy, dialStarted, true)
+				s.noteConnect(outcome.proxy, outcome.elapsed)
+			}
 			var winner []string
 			if !keepPin && !choice.isExternal(outcome.proxy) {
 				winner = s.adoptWinner(ctx, metadata, outcome.proxy, cached, members, priority, fixed)
@@ -392,7 +521,14 @@ func (s *Smart) dialSmartTCP(ctx context.Context, metadata *C.Metadata, initial 
 				s.floodRetries.clear(s.floodKey(metadata))
 			}
 			s.onDialSuccess()
+			if cmp := choice.selection.Comparison; cmp != nil && choice.routes == nil {
+				cmp.DeliveredEndpointID = routeID(outcome.proxy)
+			}
 			delivery := choice.record(s, metadata, outcome.conn, outcome.proxy.Name(), nil)
+			if delivery != nil && pending != nil {
+				pending.handoff(routeID(outcome.proxy))
+				delivery.pending, pending = pending, nil
+			}
 			return s.wrapTCPConn(outcome.conn, outcome.proxy, metadata, outcome.elapsed, winner, delivery), nil
 		}
 	}
@@ -437,176 +573,6 @@ func (s *Smart) dialSmartTCP(ctx context.Context, metadata *C.Metadata, initial 
 
 func isSmartDeadline(err error) bool {
 	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded)
-}
-
-func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (pc C.PacketConn, err error) {
-	if s.fallback != nil && s.selected.Load() == "" {
-		ctx, cancel := context.WithTimeout(ctx, C.DefaultUDPTimeout)
-		defer cancel()
-		return withSmartFallback(ctx, s, metadata, s.listenPrimary, s.fallback.group.ListenPacketContext)
-	}
-	return s.listenPrimary(ctx, metadata)
-}
-func (s *Smart) listenPrimary(ctx context.Context, metadata *C.Metadata) (pc C.PacketConn, err error) {
-	var finalErr, dialErr error
-
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	members, pool := s.dialMembers(ctx, true, true)
-	if len(pool) == 0 {
-		return nil, errSmartNoEligible
-	}
-	proxies, pinned, keepPin, cached, _ := s.selectCandidates(metadata, pool, false)
-	if len(proxies) == 0 {
-		return nil, fmt.Errorf("smart group %q has no UDP candidate: %w", s.Name(), C.ErrNotSupport)
-	}
-	if !proxies[0].SupportUDP() {
-		return nil, fmt.Errorf("smart proxy %q does not support UDP: %w", proxies[0].Name(), C.ErrNotSupport)
-	}
-
-	choice := s.externalChoice(ctx, metadata, pool, proxies, pinned && !keepPin, true)
-	if choice.selection.Comparison != nil {
-		defer func() {
-			if err != nil {
-				choice.record(s, metadata, nil, "", err)
-			}
-		}()
-	}
-	if s.externalChoiceCurrent(choice, members) {
-		attempt, stop := context.WithTimeout(ctx, externalBudget(ctx))
-		start := time.Now()
-		s.notePrimaryAttempt(ctx, choice.proxy)
-		pc, err := listenSmartPacket(attempt, choice.proxy, metadata.Clone())
-		stop()
-		elapsed := time.Since(start).Milliseconds()
-		choice.attempted(choice.proxy.Name(), elapsed, err)
-		if err == nil && ctx.Err() == nil && s.acceptExternal(&choice, metadata, members, pc) {
-			delivery := choice.record(s, metadata, pc, choice.proxy.Name(), nil)
-			s.onDialSuccess()
-			return s.wrapPacketConn(pc, choice.proxy, metadata, elapsed, nil, delivery), nil
-		}
-		if pc != nil {
-			_ = pc.Close()
-		}
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		if tunnel.ShouldStopRetry(err) {
-			return nil, err
-		}
-		if current := s.GetProxies(false); !sameRecoveryMembers(current, members) || s.selected.Load() != "" {
-			choice.record(s, metadata, nil, "", errSmartRouteChanged)
-			choice = smartExternalChoice{}
-			members, pool = s.dialMembers(ctx, false, true)
-			if len(pool) == 0 {
-				return nil, errSmartNoEligible
-			}
-			proxies, pinned, keepPin, cached, _ = s.selectCandidates(metadata, pool, false)
-			if len(proxies) == 0 || !proxies[0].SupportUDP() {
-				return nil, fmt.Errorf("smart group %q has no UDP candidate: %w", s.Name(), C.ErrNotSupport)
-			}
-		} else {
-			proxies = choice.withoutPreferred(proxies)
-		}
-	} else if choice.proxy != nil {
-		choice.preferredOutcome = "preferred_stale"
-		choice.proxy = nil
-	}
-
-	fixed := pinned && len(cached) == 0
-	if fixed {
-		cached, _ = s.store.GetUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata))
-	}
-	limit := len(proxies)
-	if limit > maxSelected {
-		limit = maxSelected
-	}
-
-	singleProxyRetry := len(proxies) == 1 && choice.proxy == nil && s.fallback == nil && !s.isBackup(ctx)
-	deadline, hasDeadline := ctx.Deadline()
-
-	for i := 0; i < limit; i++ {
-		proxy := proxies[i]
-		attempts := 1
-		if singleProxyRetry {
-			attempts = maxRetries
-		}
-
-		for a := 0; a < attempts; a++ {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			timeout := s.dialTimeout(metadata, proxy, C.DefaultUDPTimeout)
-			if remaining := limit - i; hasDeadline && remaining > 1 {
-				if share := time.Until(deadline) / time.Duration(remaining); share < timeout {
-					timeout = share
-				}
-			}
-			ctxDial, cancel := context.WithTimeout(ctx, timeout)
-			if i > 0 || choice.proxy != nil {
-				choice.startFallback()
-			}
-			start := time.Now()
-			s.notePrimaryAttempt(ctx, proxy)
-			pc, err = listenSmartPacket(ctxDial, proxy, metadata)
-			cancel()
-			connectTime := time.Since(start).Milliseconds()
-			choice.attempted(proxy.Name(), connectTime, err)
-			if err != nil {
-				if ctx.Err() != nil {
-					return nil, ctx.Err()
-				}
-				if tunnel.ShouldStopRetry(err) {
-					return nil, err
-				}
-				finalErr = err
-				if !isSmartDeadline(err) && !errors.Is(err, context.Canceled) {
-					dialErr = err
-					go s.recordConnectionStats(metadata.Clone(), proxy, nil, connectTime, 0, 0, 0, 0, 0, 0, nil, nil, err)
-				}
-				continue
-			}
-
-			var winner []string
-			if !keepPin {
-				winner = s.adoptWinner(ctx, metadata, proxy, cached, members, smartPrioritySelection{}, fixed)
-			}
-			s.onDialSuccess()
-			delivery := choice.record(s, metadata, pc, proxy.Name(), nil)
-			return s.wrapPacketConn(pc, proxy, metadata, connectTime, winner, delivery), nil
-		}
-
-		if singleProxyRetry {
-			break
-		}
-	}
-
-	if dialErr != nil {
-		if !fixed && !keepPin && ctx.Err() == nil && s.selected.Load() == "" && sameRecoveryMembers(members, s.GetProxies(false)) {
-			s.store.InvalidateUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata), cached)
-		}
-		s.groupDialFailed(proxies, dialErr, s.healthCheck)
-	}
-	return nil, finalErr
-}
-
-func listenSmartPacket(ctx context.Context, proxy C.Proxy, m *C.Metadata) (C.PacketConn, error) {
-	pc, err := proxy.ListenPacketContext(ctx, m)
-	// 部分出站在子预算耗尽后仍会返回 socket，必须先检查期限再交付。
-	if ctx.Err() != nil {
-		err = ctx.Err()
-	}
-	if err != nil {
-		if pc != nil {
-			_ = pc.Close()
-		}
-		return nil, err
-	}
-	if pc == nil {
-		return nil, io.ErrUnexpectedEOF
-	}
-	return pc, nil
 }
 
 // ref: component/dialer/dialer.go parallelDialContext
@@ -671,7 +637,7 @@ func (s *Smart) ParallelDialContext(ctx context.Context, proxies []C.Proxy, meta
 }
 
 func (s *Smart) singleDialContext(ctx context.Context, proxy C.Proxy, metadata *C.Metadata, start time.Time) (c C.Conn, connectTime int64, err error) {
-	c, err = proxy.DialContext(ctx, metadata)
+	c, err = s.dialCandidate(ctx, proxy, metadata, start)
 	connectTime = time.Since(start).Milliseconds()
 
 	if err != nil {
@@ -755,7 +721,7 @@ func smartDialBatchBounds(total, iteration int, pinned bool) (begin, end int) {
 }
 
 func (s *Smart) unwrapKey(metadata *C.Metadata) string {
-	target := metadata.SmartTarget
+	target := scoreTarget(metadata)
 	if scope := smartMediaScope(metadata); target != "" && scope != "" {
 		target = smart.FormatDBKey(target, scope)
 	}
@@ -770,14 +736,14 @@ func failLookupTargets(metadata *C.Metadata, isUDP bool) (string, []string) {
 	return smart.NetScopedTarget(metadata.WildcardTarget, isUDP), expected
 }
 
-func (s *Smart) dropUnwrapPins(metadata *C.Metadata, node string) {
+func (s *Smart) dropUnwrapPins(metadata *C.Metadata, proxy C.Proxy) {
 	m := metadata.Clone()
 	for _, network := range []C.NetWork{C.TCP, C.UDP} {
 		m.NetWork = network
 		key := s.unwrapKey(m)
-		current, _ := s.store.GetUnwrapResult(s.Name(), s.configName, key)
-		if len(current) > 0 && current[0] == node {
-			s.store.InvalidateUnwrapResult(s.Name(), s.configName, key, current)
+		current, _ := s.store.GetUnwrapEntry(s.Name(), s.configName, key)
+		if len(current.Proxies) > 0 && current.Proxies[0] == proxy.Name() && matchesWinner(proxy, current.EndpointID) {
+			s.store.InvalidateUnwrapResult(s.Name(), s.configName, key, current.Proxies)
 		}
 	}
 }
@@ -797,6 +763,9 @@ func (s *Smart) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
 		}
 	}
 
+	if s.adaptive != nil {
+		proxies = s.adaptiveCandidates(context.Background(), metadata, proxies, proxies, false)
+	}
 	candidates, _, _ := s.selectProxies(metadata, proxies)
 	if len(candidates) != 0 {
 		return candidates[0]
@@ -817,8 +786,8 @@ func (s *Smart) WrapConnWithMetric(c C.Conn, proxy C.Proxy, metadata *C.Metadata
 }
 
 func (s *Smart) wrapTCPConn(c C.Conn, proxy C.Proxy, metadata *C.Metadata, connectTime int64, winner []string, delivery *smartDelivery) C.Conn {
-	s.exitWatch.EnsureLoaded(proxy.Name())
-	if region, asn := s.exitWatch.Label(metadata.WildcardTarget, proxy.Name()); region != "" || asn != "" {
+	s.exitWatch.EnsureLoaded(routeID(proxy))
+	if region, asn := s.exitWatch.Label(metadata.WildcardTarget, routeID(proxy)); region != "" || asn != "" {
 		metadata.ExitGeoIP = region
 		if s.preferASN {
 			metadata.ExitIPASN = asn
@@ -850,8 +819,22 @@ func (s *Smart) wrapTCPConn(c C.Conn, proxy C.Proxy, metadata *C.Metadata, conne
 			timing.traceID = delivery.FlowID
 		}
 		timing.logEvent(smartTimingEvent{phase: "stream-ready"})
+	}
+	if timing != nil || delivery != nil {
 		c = callback.NewFirstWriteCallBackConn(c, func(err error) {
-			timing.logEvent(timing.firstWriteEvent(time.Now(), err))
+			now := time.Now()
+			if err != nil && delivery != nil {
+				delivery.pending.release()
+			}
+			if err == nil && delivery != nil {
+				delivery.written.Store(now)
+				if needHandshake && delivery.EndpointID != "" && delivery.EndpointID == routeID(proxy) {
+					s.businessHealth().record(s.GetProxies(false), proxy, delivery.started, true)
+				}
+			}
+			if timing != nil {
+				timing.logEvent(timing.firstWriteEvent(now, err))
+			}
 		})
 	} else if needHandshake {
 		c = callback.NewFirstWriteCallBackConn(c, nil)
@@ -859,6 +842,9 @@ func (s *Smart) wrapTCPConn(c C.Conn, proxy C.Proxy, metadata *C.Metadata, conne
 
 	c = callback.NewFirstReadCallBackConn(c, func(err error) {
 		now := time.Now()
+		if delivery != nil {
+			delivery.pending.release()
+		}
 		firstReadLatency.Store(now.Sub(start).Milliseconds())
 		if err == nil || errors.Is(err, io.EOF) {
 			delivery.firstResponse(firstReadLatency.Load())
@@ -872,6 +858,14 @@ func (s *Smart) wrapTCPConn(c C.Conn, proxy C.Proxy, metadata *C.Metadata, conne
 	})
 
 	if delivery != nil {
+		delivery.stream = streamScope(metadata)
+		delivery.hop = smartHop(proxy)
+		delivery.business = businessScope(metadata)
+		delivery.winner = winner
+		delivery.cacheKey = s.unwrapKey(metadata)
+		if delivery.EndpointID == "" {
+			delivery.EndpointID = routeID(proxy)
+		}
 		delivery.readErr, delivery.writeErr = &observedReadErr, &observedWriteErr
 	}
 	if metadata.Type != C.INNER && (delivery != nil || statistic.SmartTrafficObservationEnabled() || s.downloadCooldown != nil) {
@@ -880,7 +874,7 @@ func (s *Smart) wrapTCPConn(c C.Conn, proxy C.Proxy, metadata *C.Metadata, conne
 	return s.registerClosureMetricsCallback(
 		c, proxy, metadata, connectTime,
 		&firstReadLatency, &firstReadErr,
-		&observedReadErr, &observedWriteErr, timing, winner,
+		&observedReadErr, &observedWriteErr, timing, winner, delivery,
 	)
 }
 
@@ -889,8 +883,8 @@ func (s *Smart) WrapPacketConnWithMetric(pc C.PacketConn, proxy C.Proxy, metadat
 }
 
 func (s *Smart) wrapPacketConn(pc C.PacketConn, proxy C.Proxy, metadata *C.Metadata, connectTime int64, winner []string, delivery *smartDelivery) C.PacketConn {
-	s.exitWatch.EnsureLoaded(proxy.Name())
-	if region, asn := s.exitWatch.Label(metadata.WildcardTarget, proxy.Name()); region != "" || asn != "" {
+	s.exitWatch.EnsureLoaded(routeID(proxy))
+	if region, asn := s.exitWatch.Label(metadata.WildcardTarget, routeID(proxy)); region != "" || asn != "" {
 		metadata.ExitGeoIP = region
 		if s.preferASN {
 			metadata.ExitIPASN = asn
@@ -905,12 +899,27 @@ func (s *Smart) wrapPacketConn(pc C.PacketConn, proxy C.Proxy, metadata *C.Metad
 	pc = callback.NewErrorCallBackPacketConn(pc, &observedReadErr, &observedWriteErr)
 	pc = callback.NewFirstReadCallBackPacketConn(pc, func(latency int64) {
 		udpLatency.Store(latency)
+		if delivery != nil && delivery.confirmUDP != nil {
+			delivery.confirmUDP(time.Now())
+		}
 		delivery.firstResponse(latency)
+		s.liveMediaReply(delivery, time.Now())
 	})
 
 	var flowID string
 	if delivery != nil {
+		delivery.stream = streamScope(metadata)
+		if s.adaptive == nil {
+			delivery.business = businessScope(metadata)
+		}
+		delivery.udpDialMS = connectTime
+		delivery.hop = smartHop(proxy)
 		delivery.readErr, delivery.writeErr = &observedReadErr, &observedWriteErr
+		if delivery.EndpointID == "" {
+			delivery.EndpointID = routeID(proxy)
+		}
+		delivery.winner = winner
+		delivery.cacheKey = s.unwrapKey(metadata)
 		flowID = delivery.FlowID
 	}
 	observe := metadata.Type != C.INNER && statistic.SmartTrafficObservationEnabled()
@@ -996,6 +1005,9 @@ func (s *Smart) MarshalJSON() ([]byte, error) {
 	if statistic.SmartTrafficObservationEnabled() || s.preserveActiveConnections && smartexternal.Default.Policy().Applied {
 		data["smart-feedback"] = s.feedback.summary()
 	}
+	if s.adaptive != nil {
+		data["adaptivePoolSize"] = s.adaptive.size
+	}
 	if s.fallback != nil {
 		data["fallbackGroup"] = s.fallback.group.Name()
 		data["fallbackOn"] = s.fallback.on
@@ -1012,6 +1024,7 @@ func (s *Smart) Proxies() []C.Proxy {
 }
 
 func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names []string, weights []float64, all []C.Proxy, minCount int, isUDP bool, retry *smartFloodAttempts) ([]C.Proxy, bool) {
+	idFor := s.memberIDs(all)
 	blockedNodes := s.store.GetBlockedNodes(s.Name(), s.configName)
 	lookupTarget, extraTargets := failLookupTargets(metadata, isUDP)
 	wtFailNodes, wtBlocked := s.store.GetHostStatus(s.Name(), s.configName, lookupTarget, int(s.hostFailLimit.Load()), extraTargets...)
@@ -1044,7 +1057,7 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 
 	for i, name := range names {
 		proxy := proxiesByName[i]
-		if proxy == nil || blockedNodes[name] || !proxy.AliveForTestUrl(s.testUrl) || (isUDP && !proxy.SupportUDP()) {
+		if proxy == nil || blockedNodes[idFor(proxy)] || !proxy.AliveForTestUrl(s.testUrl) || (isUDP && !proxy.SupportUDP()) {
 			continue
 		}
 		w := 0.0
@@ -1054,15 +1067,15 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 		if weights != nil && w < smart.AllowedWeight {
 			continue
 		}
-		if wtFailNodes[name] != 0 {
-			if !wtBlocked || wtFailNodes[name] == 1 {
+		if failure := hostFailure(wtFailNodes, name, idFor(proxy)); failure != 0 {
+			if !wtBlocked || failure == 1 {
 				if i == 0 {
 					softSkipped = true
 				}
 				continue
 			}
 		}
-		if s.exitWatch.Defer(wildcardTarget, name, now, smart.ProbeTimeout) {
+		if s.exitWatch.Defer(wildcardTarget, idFor(proxy), now, smart.ProbeTimeout) {
 			if i == 0 {
 				softSkipped = true
 			}
@@ -1104,7 +1117,7 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 		key := sortKey{
 			delay:     p.LastDelayForTestUrl(s.testUrl),
 			index:     i,
-			suspected: s.exitWatch.Suspected(wildcardTarget, p.Name()),
+			suspected: s.exitWatch.Suspected(wildcardTarget, idFor(p)),
 		}
 		if hasPriority {
 			key.factor = s.getPriorityFactor(p.Name())
@@ -1145,22 +1158,23 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 
 	filtered := make([]int, 0, len(ranked))
 	for i, kp := range ranked {
+		proxy := kp.proxy
 		name := kp.proxy.Name()
 		if _, isCandidate := nameIndex[name]; isCandidate {
 			continue
 		}
-		if wtFailNodes[name] != 0 {
-			if !wtBlocked || wtFailNodes[name] == 1 {
+		if failure := hostFailure(wtFailNodes, name, idFor(proxy)); failure != 0 {
+			if !wtBlocked || failure == 1 {
 				continue
 			}
 		}
-		if blockedNodes[name] {
+		if blockedNodes[idFor(proxy)] {
 			continue
 		}
 		if !kp.proxy.AliveForTestUrl(s.testUrl) {
 			continue
 		}
-		if s.exitWatch.Defer(wildcardTarget, name, now, smart.ProbeTimeout) {
+		if s.exitWatch.Defer(wildcardTarget, idFor(proxy), now, smart.ProbeTimeout) {
 			continue
 		}
 		filtered = append(filtered, i)
@@ -1187,9 +1201,9 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 		sortFallback()
 		for _, kp := range ranked {
 			p := kp.proxy
-			if (wtFailNodes[p.Name()] == 0 || (wtBlocked && wtFailNodes[p.Name()] != 1)) &&
+			if (hostFailure(wtFailNodes, p.Name(), idFor(p)) == 0 || (wtBlocked && hostFailure(wtFailNodes, p.Name(), idFor(p)) != 1)) &&
 				p.AliveForTestUrl(s.testUrl) &&
-				!s.exitWatch.Defer(wildcardTarget, p.Name(), now, smart.ProbeTimeout) {
+				!s.exitWatch.Defer(wildcardTarget, idFor(p), now, smart.ProbeTimeout) {
 				selected = append(selected, p)
 			}
 			if len(selected) >= minCount && retry == nil {
@@ -1200,7 +1214,7 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 		if len(selected) == 0 {
 			for _, kp := range ranked {
 				p := kp.proxy
-				if p.AliveForTestUrl(s.testUrl) && !s.exitWatch.Defer(wildcardTarget, p.Name(), now, smart.ProbeTimeout) {
+				if p.AliveForTestUrl(s.testUrl) && !s.exitWatch.Defer(wildcardTarget, idFor(p), now, smart.ProbeTimeout) {
 					selected = append(selected, p)
 				}
 				if len(selected) >= minCount && retry == nil {
@@ -1212,7 +1226,7 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 		if len(selected) == 0 {
 			for _, kp := range ranked {
 				p := kp.proxy
-				if wtFailNodes[p.Name()] == 1 || s.exitWatch.Defer(wildcardTarget, p.Name(), now, smart.ProbeTimeout) {
+				if hostFailure(wtFailNodes, p.Name(), idFor(p)) == 1 || s.exitWatch.Defer(wildcardTarget, idFor(p), now, smart.ProbeTimeout) {
 					continue
 				}
 				selected = append(selected, p)
@@ -1230,8 +1244,8 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 			if !p.AliveForTestUrl(s.testUrl) {
 				continue
 			}
-			if s.exitWatch.Defer(wildcardTarget, p.Name(), now, smart.ProbeTimeout) &&
-				s.exitWatch.AllowFallback(wildcardTarget, p.Name(), now, smart.ProbeTimeout) {
+			if s.exitWatch.Defer(wildcardTarget, idFor(p), now, smart.ProbeTimeout) &&
+				s.exitWatch.AllowFallback(wildcardTarget, idFor(p), now, smart.ProbeTimeout) {
 				selected = append(selected, p)
 				break
 			}
@@ -1287,6 +1301,15 @@ func (s *Smart) selectCandidates(metadata *C.Metadata, proxies []C.Proxy, tcpDia
 	proxies = s.downloadCandidates(metadata, proxies)
 	key := s.unwrapKey(metadata)
 	entry, expired := s.store.GetUnwrapEntry(s.Name(), s.configName, key)
+	if len(entry.Proxies) > 0 {
+		// Retain the old slice for compare-and-swap, but never pin a new
+		// endpoint under an old display name.
+		if !lo.ContainsBy(proxies, func(p C.Proxy) bool { return p.Name() == entry.Proxies[0] && matchesWinner(p, entry.EndpointID) }) {
+			expired = true
+			entry.SelectedAt = time.Time{}
+			entry.EligibleHigher = nil
+		}
+	}
 	var priority smartPrioritySelection
 	if tcpDial && !isUDP && !s.prioritySortOnly && len(s.policyPriority) > 0 {
 		priority = s.checkTCPPriority(metadata, proxies, entry)
@@ -1294,7 +1317,7 @@ func (s *Smart) selectCandidates(metadata *C.Metadata, proxies []C.Proxy, tcpDia
 			priority.eligible = s.eligibleMembers(metadata, proxies, false)
 		}
 		if priority.reselect {
-			names, weights := s.freshCandidateNames(metadata.SmartTarget, false)
+			names, weights := s.rankedNames(metadata, false, proxies)
 			ranked, _ := s.filterProxies(metadata, wildcardTarget, names, weights, proxies, len(proxies), false, nil)
 			candidates := s.priorityCandidates(proxies, ranked, priority)
 			return candidates, false, false, priority.entry.Proxies, priority
@@ -1302,14 +1325,14 @@ func (s *Smart) selectCandidates(metadata *C.Metadata, proxies []C.Proxy, tcpDia
 	}
 	// 过期后重新排名，只有成功交付的候选才能替换原快照。
 	pinned := !expired && len(entry.Proxies) != 0
-	if pinned && !isUDP && s.downloadCooldown != nil &&
+	if pinned && (s.adaptive != nil || streamScope(metadata) != "" || !isUDP && (tcpDial || s.downloadCooldown != nil)) &&
 		!lo.ContainsBy(proxies, func(p C.Proxy) bool { return p.Name() == entry.Proxies[0] }) {
 		pinned = false
 	}
 	resultNames := entry.Proxies
 	var resultWeights []float64
 	if !pinned {
-		resultNames, resultWeights = s.freshCandidateNames(metadata.SmartTarget, isUDP)
+		resultNames, resultWeights = s.rankedNames(metadata, isUDP, proxies)
 	}
 
 	// a pin that cannot serve this network leaves it to the other one, so the candidates are
@@ -1317,7 +1340,7 @@ func (s *Smart) selectCandidates(metadata *C.Metadata, proxies []C.Proxy, tcpDia
 	if pinned && isUDP && len(resultNames) > 0 && lo.ContainsBy(proxies, func(p C.Proxy) bool {
 		return p.Name() == resultNames[0] && !p.SupportUDP()
 	}) {
-		resultNames, resultWeights = s.freshCandidateNames(metadata.SmartTarget, isUDP)
+		resultNames, resultWeights = s.rankedNames(metadata, isUDP, proxies)
 		pinned = false
 	}
 
@@ -1636,8 +1659,8 @@ func (s *Smart) claimASNEvidence() {
 }
 
 func (s *Smart) getHistoryConnectStats(metadata *C.Metadata, proxy C.Proxy) int64 {
-	target := metadata.SmartTarget
-	proxyName := proxy.Name()
+	target := scoreTarget(metadata)
+	proxyName := routeID(proxy)
 	cacheKey := smart.FormatDBKey(smart.KeyTypeStats, s.configName, s.Name(), target, proxyName)
 	atomicRecord := s.store.GetOrCreateAtomicRecord(cacheKey, s.Name(), s.configName, target, proxyName)
 	return atomicRecord.ConnectTime()
@@ -1659,7 +1682,7 @@ func (s *Smart) saveStatsRecord(target string, proxy C.Proxy, record *smart.Stat
 			Group:  s.Name(),
 			Config: s.configName,
 			Target: target,
-			Node:   proxy.Name(),
+			Node:   routeID(proxy),
 			Data:   data,
 		})
 	}
@@ -1770,6 +1793,20 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy, winne
 		return
 	}
 
+	// A clean close without a reply is not delivery evidence. Silent
+	// requests are handled by deliveryResult, independently of model stats.
+	if normalDelivery(metadata) && downloadTotal == 0 &&
+		(err == nil || deliveryCanceled(err)) {
+		return
+	}
+	if s.adaptive != nil && normalDelivery(metadata) {
+		if metadata.Type == C.INNER {
+			return
+		}
+		if metadata.SmartRouteScope == "" || !s.adaptive.admit(metadata, modelStream(err), time.Now()) {
+			return
+		}
+	}
 	s.exitWatch.MaybeProbe(s.ctx, proxy)
 	if s.testUrlHost != "" && strings.EqualFold(metadata.Host, s.testUrlHost) {
 		return
@@ -1803,8 +1840,10 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy, winne
 	isUDP := metadata.NetWork == C.UDP
 
 	target := metadata.SmartTarget
+	statsTarget := scoreTarget(metadata)
 	wildcardTarget := metadata.WildcardTarget
-	cacheKey := smart.FormatDBKey(smart.KeyTypeStats, s.configName, s.Name(), target, proxyName)
+	statsNode := routeID(proxy)
+	cacheKey := smart.FormatDBKey(smart.KeyTypeStats, s.configName, s.Name(), statsTarget, statsNode)
 	asnNumber := s.getASNCode(metadata)
 	priorityFactor := s.getPriorityFactor(proxyName)
 
@@ -1832,7 +1871,7 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy, winne
 		weightType = smart.WeightTypeUDP
 	}
 
-	lock := smart.GetTargetNodeLock(target, s.Name(), proxyName)
+	lock := smart.GetTargetNodeLock(statsTarget, s.Name(), statsNode)
 	lock.Lock()
 	locked := true
 	defer func() {
@@ -1841,7 +1880,7 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy, winne
 		}
 	}()
 
-	atomicRecord := s.store.GetOrCreateAtomicRecord(cacheKey, s.Name(), s.configName, target, proxyName)
+	atomicRecord := s.store.GetOrCreateAtomicRecord(cacheKey, s.Name(), s.configName, statsTarget, statsNode)
 
 	switch {
 	case err != nil:
@@ -1932,7 +1971,7 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy, winne
 	// snapshot is not read at all
 	var state targetState
 	if s.selected.Load() == "" && metadata.SmartBlock != "blocked" && metadata.SmartBlock != "degraded" {
-		state = s.readTargetState(metadata, proxyName)
+		state = s.readTargetState(metadata, statsNode)
 	}
 	adjWeight, isDegraded, checked, blockCode := s.checkNodeQuality(state, metadata, proxy, connQuality{
 		err:            err,
@@ -1953,7 +1992,11 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy, winne
 	if blockCode == blockCodeStalled {
 		blockTTL = stalledProbeTTL
 	}
-	failedBlock := s.markNodeFailure(metadata, proxyName, isDegraded, checked, blockCode, blockTTL)
+	failureKey := statsNode
+	if blockCode == blockCodeManual {
+		failureKey = proxyName
+	}
+	failedBlock := s.markNodeFailure(metadata, failureKey, isDegraded, checked, blockCode, blockTTL)
 
 	newWeight := updateEMA(oldWeight, adjWeight)
 	atomicRecord.SetLastUsed(time.Now().Unix())
@@ -1978,7 +2021,7 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy, winne
 		s.winnerMu.Unlock()
 	}
 
-	s.saveStatsRecord(target, proxy, statsSnapshot)
+	s.saveStatsRecord(statsTarget, proxy, statsSnapshot)
 
 	if s.collectData {
 		collectedWeight := adjWeight / priorityFactor
@@ -2001,8 +2044,11 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy, winne
 		connectTime, latency, uploadTotalMB, downloadTotalMB, maxUploadRateKB, maxDownloadRateKB, connectionDuration, ModelPredicted, lossRate, cumulLossRate)
 }
 
-func (s *Smart) registerClosureMetricsCallback(c C.Conn, proxy C.Proxy, metadata *C.Metadata, connectTime int64, firstReadLatency *atomic.Int64, firstReadErr *atomic.TypedValue[error], observedReadErr *atomic.TypedValue[error], observedWriteErr *atomic.TypedValue[error], timing *smartConnectionTiming, winner []string) C.Conn {
+func (s *Smart) registerClosureMetricsCallback(c C.Conn, proxy C.Proxy, metadata *C.Metadata, connectTime int64, firstReadLatency *atomic.Int64, firstReadErr *atomic.TypedValue[error], observedReadErr *atomic.TypedValue[error], observedWriteErr *atomic.TypedValue[error], timing *smartConnectionTiming, winner []string, delivery *smartDelivery) C.Conn {
 	return callback.NewCloseCallbackConn(c, func() {
+		if delivery != nil {
+			delivery.pending.release()
+		}
 		tracker := statistic.DefaultManager.Get(metadata.UUID)
 		if tracker != nil {
 			info := tracker.Info()
@@ -2031,24 +2077,19 @@ func (s *Smart) registerClosureMetricsCallback(c C.Conn, proxy C.Proxy, metadata
 				windowStats = s.lossSampler.Consume(source, stats)
 			}
 
-			var closeErr error
-			if readErr != nil {
-				if readErr == io.EOF {
-					if writeErr != nil && writeErr != io.EOF {
-						closeErr = writeErr
-					}
-				} else {
-					closeErr = readErr
-				}
+			closeErr := smartTransferError(readErr, writeErr)
+			if downloadTotal > 0 && closeErr != nil && !info.DownloadDegraded() && normalDelivery(metadata) {
+				return
 			}
-
 			// a connection the group closed on purpose is not a transfer failure
 			recordMetadata := metadata
 			if info.DownloadDegraded() {
 				recordMetadata = metadata.Clone()
 				recordMetadata.SmartBlock = "degraded"
 			}
-			if recordMetadata.SmartBlock == "degraded" {
+			// A terminal read error cannot erase bytes already delivered. Keep
+			// the terminal outcome on SmartDecision for separate diagnosis.
+			if downloadTotal > 0 || recordMetadata.SmartBlock == "degraded" {
 				closeErr = nil
 			}
 
@@ -2069,12 +2110,12 @@ func (s *Smart) registerPacketClosureMetricsCallback(pc C.PacketConn, proxy C.Pr
 			maxUploadRate := info.MaxUploadRate.Load()
 			maxDownloadRate := info.MaxDownloadRate.Load()
 
-			closeErr := observedReadErr.Load()
-			if closeErr == nil {
-				closeErr = observedWriteErr.Load()
+			closeErr := smartTransferError(observedReadErr.Load(), observedWriteErr.Load())
+			if s.adaptive != nil && downloadTotal > 0 && closeErr != nil && normalDelivery(metadata) {
+				return
 			}
 			// a connection the group closed on purpose is not a transfer failure
-			if metadata.SmartBlock == "degraded" {
+			if downloadTotal > 0 || metadata.SmartBlock == "degraded" {
 				closeErr = nil
 			}
 
@@ -2247,7 +2288,7 @@ func (s *Smart) checkNodesStable() {
 
 		currentAnomaly, unstable, _, newGrade := s.calcMADMetrics(delays)
 
-		proxyName := p.Name()
+		proxyName := routeID(p)
 		var blockCopy *smart.NodeState
 		blockSignals := ""
 		s.store.UpdateNodeState(s.Name(), s.configName, proxyName, func(state *smart.NodeState) {
@@ -2352,7 +2393,7 @@ func (s *Smart) checkNodeQuality(state targetState, metadata *C.Metadata, proxy 
 		return q.weight, false, true, blockCodeError
 	}
 
-	if state.failNodes[proxyName] != 0 {
+	if hostFailure(state.failNodes, proxyName, routeID(proxy)) != 0 {
 		return q.weight, false, false, 0
 	}
 
@@ -2466,7 +2507,7 @@ func (s *Smart) checkHostStatus() {
 	proxies := s.GetProxies(false)
 	proxyMap := make(map[string]C.Proxy, len(proxies))
 	for _, p := range proxies {
-		proxyMap[p.Name()] = p
+		proxyMap[routeID(p)] = p
 	}
 
 	toCheck, err := s.store.CheckHostStatus(s.Name(), s.configName, int(s.hostFailLimit.Load()))
@@ -2549,24 +2590,25 @@ sendLoop:
 // The verdict lands after its connection is gone, outside the (target, node) stats lock, so the pin,
 // the membership and the stop-loss have to be re-checked before anything is written.
 func (s *Smart) probeAfterClose(metadata *C.Metadata, proxy C.Proxy, eligible bool) {
+	id := routeID(proxy)
 	now := time.Now()
 	if smart.HostBackedOff(s.configName, s.Name(), metadata.Host) {
 		log.Debugln("[Smart] Probe skipped for host [%s] on node [%s], the host is backed off", metadata.Host, proxy.Name())
 		return
 	}
-	if !s.probeThrottle.AllowNode(metadata.WildcardTarget, proxy.Name(), now) {
+	if !s.probeThrottle.AllowNode(metadata.WildcardTarget, id, now) {
 		if eligible {
 			reason := ""
-			if s.probeThrottle.PendingFor(metadata.WildcardTarget, proxy.Name(), now) > stalledProbeGrace {
+			if s.probeThrottle.PendingFor(metadata.WildcardTarget, id, now) > stalledProbeGrace {
 				reason = "stalled probe"
-			} else if s.probeThrottle.Unproven(metadata.WildcardTarget, proxy.Name()) {
+			} else if s.probeThrottle.Unproven(metadata.WildcardTarget, id) {
 				reason = "probe unproven"
 			}
 			if reason != "" {
-				s.probeThrottle.ClearUnproven(metadata.WildcardTarget, proxy.Name())
-				s.markNodeFailure(metadata, proxy.Name(), true, true, blockCodeStalled, stalledProbeTTL)
-				if s.ruleExcluded(metadata.SmartTarget, proxy.Name()) {
-					s.dropUnwrapPins(metadata, proxy.Name())
+				s.probeThrottle.ClearUnproven(metadata.WildcardTarget, id)
+				s.markNodeFailure(metadata, id, true, true, blockCodeStalled, stalledProbeTTL)
+				if s.ruleExcluded(metadata.SmartTarget, id) {
+					s.dropUnwrapPins(metadata, proxy)
 				}
 				log.Debugln("[Smart] Probe Group: [%s] - Node: [%s] - Host: [%s] avoided for [%s]: [%s]", s.Name(), proxy.Name(), metadata.Host, stalledProbeTTL, reason)
 			}
@@ -2581,25 +2623,25 @@ func (s *Smart) probeAfterClose(metadata *C.Metadata, proxy C.Proxy, eligible bo
 		return
 	}
 
-	s.probeThrottle.MarkPending(metadata.WildcardTarget, proxy.Name(), now)
+	s.probeThrottle.MarkPending(metadata.WildcardTarget, id, now)
 	clone := metadata.Clone()
 	nodeName := proxy.Name()
 	go func() {
 		defer done()
-		defer s.probeThrottle.ClearPending(clone.WildcardTarget, nodeName)
+		defer s.probeThrottle.ClearPending(clone.WildcardTarget, id)
 
 		verdict := s.probeVerdict(proxy, clone.Host)
 		if verdict.Action == smart.VerdictIgnore {
 			if verdict.Unproven {
 				at := time.Now()
-				s.probeThrottle.MarkUnproven(clone.WildcardTarget, nodeName, at)
-				s.probeThrottle.NoteFailure(clone.WildcardTarget, nodeName, at)
+				s.probeThrottle.MarkUnproven(clone.WildcardTarget, id, at)
+				s.probeThrottle.NoteFailure(clone.WildcardTarget, id, at)
 			}
 			log.Debugln("[Smart] Probe Group: [%s] - Node: [%s] - Host: [%s] ignored answer [%s]", s.Name(), nodeName, clone.Host, verdict.Reason)
 			return
 		}
-		s.probeThrottle.ClearUnproven(clone.WildcardTarget, nodeName)
-		if s.selected.Load() != "" || !lo.ContainsBy(s.GetProxies(false), func(p C.Proxy) bool { return p.Name() == nodeName }) {
+		s.probeThrottle.ClearUnproven(clone.WildcardTarget, id)
+		if s.selected.Load() != "" || !lo.ContainsBy(s.GetProxies(false), func(p C.Proxy) bool { return p.Name() == nodeName && routeID(p) == id }) {
 			return
 		}
 		if _, wtBlocked := s.store.GetHostStatus(s.Name(), s.configName, clone.WildcardTarget, int(s.hostFailLimit.Load()), clone.SmartTarget); wtBlocked {
@@ -2607,18 +2649,18 @@ func (s *Smart) probeAfterClose(metadata *C.Metadata, proxy C.Proxy, eligible bo
 		}
 
 		if verdict.Action == smart.VerdictReachable {
-			if cleared := s.applyNodeAnswer(proxy, clone, clone.WildcardTarget, nodeName, verdict); cleared {
+			if cleared := s.applyNodeAnswer(proxy, clone, clone.WildcardTarget, id, verdict); cleared {
 				log.Debugln("[Smart] Exit suspicion [%s] target [%s] cleared by node [%s]", s.Name(), clone.WildcardTarget, nodeName)
 			}
 			log.Debugln("[Smart] Probe Group: [%s] - Node: [%s] - Host: [%s] recovered [%s]", s.Name(), nodeName, clone.Host, verdict.Reason)
 			return
 		}
 
-		s.probeThrottle.NoteFailure(clone.WildcardTarget, nodeName, time.Now())
-		s.applyNodeAnswer(proxy, clone, clone.WildcardTarget, nodeName, verdict)
-		if s.ruleExcluded(clone.SmartTarget, nodeName) {
+		s.probeThrottle.NoteFailure(clone.WildcardTarget, id, time.Now())
+		s.applyNodeAnswer(proxy, clone, clone.WildcardTarget, id, verdict)
+		if s.ruleExcluded(clone.SmartTarget, id) {
 			s.closeSameConnection(clone, nodeName, clone.SmartTarget, true)
-			s.dropUnwrapPins(clone, nodeName)
+			s.dropUnwrapPins(clone, proxy)
 		}
 		log.Debugln("[Smart] Probe Group: [%s] - Node: [%s] - Host: [%s] avoided for [%s]: [%s]", s.Name(), nodeName, clone.Host, verdict.TTL, verdict.Reason)
 	}()
@@ -2763,7 +2805,7 @@ func (s *Smart) runPrefetch() {
 	proxies := s.GetProxies(true)
 	proxyMap := make(map[string]bool, len(proxies))
 	for _, proxy := range proxies {
-		proxyMap[proxy.Name()] = true
+		proxyMap[routeID(proxy)] = true
 	}
 	s.store.RunPrefetch(s.Name(), s.configName, proxyMap)
 }
@@ -2818,7 +2860,7 @@ func (s *Smart) updateNodeRanking() {
 
 	log.Debugln("[Smart] Starting node ranking update for policy group [%s]", s.Name())
 
-	rankingWrapper, err := s.store.GetNodeWeightRanking(s.Name(), s.configName, s.testUrl, proxies)
+	rankingWrapper, err := s.store.GetRouteWeightRanking(s.Name(), s.configName, s.testUrl, proxies, routeID)
 	if err != nil {
 		log.Warnln("[Smart] Failed to update node ranking: %v", err)
 		return
@@ -2877,6 +2919,7 @@ func (s *Smart) cleanupOrphanedNodeCache() {
 	proxyMap := make(map[string]bool, len(proxies))
 	for _, proxy := range proxies {
 		proxyMap[proxy.Name()] = true
+		proxyMap[routeID(proxy)] = true
 	}
 
 	cachedNodes, err := s.store.GetAllNodesForGroup(s.Name(), s.configName)
@@ -2920,4 +2963,20 @@ func (s *Smart) Close() error {
 	smartInitOnce = sync.Once{}
 
 	return nil
+}
+
+func modelStream(err error) string {
+	if err != nil {
+		return "model_failure"
+	}
+	return "model"
+}
+
+func (s *Smart) linkAdaptiveBackup() {
+	if s.fallback == nil || s.fallback.group == nil || s.adaptive == nil {
+		return
+	}
+	if backup, ok := s.fallback.group.Adapter().(*Smart); ok && backup.adaptive != nil {
+		s.adaptive.routeEvidence = backup.adaptive.routeEvidence
+	}
 }

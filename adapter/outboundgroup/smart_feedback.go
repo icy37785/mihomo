@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"hash/maphash"
 	"io"
 	"net"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/metacubex/mihomo/common/atomic"
@@ -34,8 +37,33 @@ func smartRequestPurpose(m *C.Metadata) string {
 
 // 仅保留已交付连接的归因信息，不持有快照、候选集合或在途请求。
 type smartDelivery struct {
+	TargetTag          string `json:"target_tag,omitempty"`
+	UnansweredMS       *int64 `json:"unanswered_ms,omitempty"`
+	FeedbackDelayMS    int64  `json:"feedback_delay_ms,omitempty"`
+	FirstRelayEnd      string `json:"first_relay_end,omitempty"`
+	Uploaded           int64  `json:"uploaded_bytes,omitempty"`
+	Downloaded         int64  `json:"downloaded_bytes,omitempty"`
+	LifetimeMS         int64  `json:"lifetime_ms,omitempty"`
+	pending            *pendingDelivery
+	confirmUDP         func(time.Time)
+	udpDialMS          int64
+	stream             string
+	business, cacheKey string
+	winner             []string
+	RequestID          string `json:"request_id,omitempty"`
+	Attempt            int    `json:"attempt,omitempty"`
+	HealthAction       string `json:"health_action,omitempty"`
+	CacheInvalidated   bool   `json:"cache_invalidated,omitempty"`
+	ErrorClass         string `json:"error_class,omitempty"`
+
+	EndpointID    string `json:"endpoint_id,omitempty"`
+	service       string
+	hop           string
+	started       time.Time
+	SampleLimited bool `json:"sample_limited,omitempty"`
+
 	FlowID            string  `json:"flow_id"`
-	TrackerID         string  `json:"tracker_id"`
+	TrackerID         string  `json:"tracker_id,omitempty"`
 	ConfigurationID   string  `json:"configuration_id"`
 	Network           string  `json:"network"`
 	Purpose           string  `json:"request_purpose"`
@@ -43,9 +71,11 @@ type smartDelivery struct {
 	Route             string  `json:"route"`
 	Outcome           string  `json:"outcome"`
 	FirstResponseMS   *int64  `json:"first_response_ms,omitempty"`
+	ShortRate         float64 `json:"short_transfer_bytes_per_second,omitempty"`
 	SustainedRate     float64 `json:"sustained_bytes_per_second,omitempty"`
 	SelectionMS       int64   `json:"selection_elapsed_ms"`
 	chain             C.Chain
+	written           atomic.TypedValue[time.Time]
 	first             atomic.Int64
 	peer              atomic.Pointer[netip.AddrPort]
 	mixed             atomic.Bool
@@ -56,7 +86,7 @@ type smartDelivery struct {
 }
 
 func newSmartDelivery(d smartexternal.Decision, node string) *smartDelivery {
-	return &smartDelivery{FlowID: d.FlowID, ConfigurationID: d.ConfigurationID, Network: d.Network, Purpose: d.RequestPurpose, Node: node, Route: d.WinnerRecheck, SelectionMS: *d.SelectionComparison.SelectionElapsedMillis, chain: d.Chains}
+	return &smartDelivery{RequestID: d.RequestID, Attempt: d.Attempt, FlowID: d.FlowID, ConfigurationID: d.ConfigurationID, Network: d.Network, Purpose: d.RequestPurpose, Node: node, Route: d.WinnerRecheck, SelectionMS: *d.SelectionComparison.SelectionElapsedMillis, chain: d.Chains}
 }
 
 func (d *smartDelivery) firstResponse(ms int64) {
@@ -104,13 +134,51 @@ func (d *smartDelivery) sample(rate float64, interrupted bool) {
 	d.lastRate = rate
 }
 
+// A local close or deadline cannot establish a remote transport failure.
+func deliveryCanceled(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe) || isSmartDeadline(err)
+}
+
+func smartTransferError(read, write error) error {
+	if read != nil && !errors.Is(read, io.EOF) {
+		// A teardown on the read side must not mask a concrete write failure.
+		if deliveryCanceled(read) && write != nil && !errors.Is(write, io.EOF) && !deliveryCanceled(write) {
+			return write
+		}
+		return read
+	}
+	if !errors.Is(write, io.EOF) {
+		return write
+	}
+	return nil
+}
+
+// Measure silence after the first successful write, not from dial start.
+// With no corresponding write timestamp we cannot blame an idle connection.
+func (d *smartDelivery) silentOutcome(upload int64, now time.Time) string {
+	if d.Network != "tcp" {
+		return "unobserved"
+	}
+	if upload == 0 {
+		return "idle"
+	}
+	written := d.written.Load()
+	if !written.IsZero() && now.Sub(written) >= 2*time.Second {
+		return "no_response"
+	}
+	return "upload_only"
+}
+
 func (d *smartDelivery) finish(s *Smart, t statistic.Tracker) {
 	info := t.Info()
 	d.TrackerID = t.ID()
-	err := d.readErr.Load()
-	if err == nil || errors.Is(err, io.EOF) {
-		err = d.writeErr.Load()
+	d.FirstRelayEnd = info.FirstRelayEnd()
+	d.Uploaded = info.UploadTotal.Load()
+	d.Downloaded = info.DownloadTotal.Load()
+	if !info.Start.IsZero() {
+		d.LifetimeMS = time.Since(info.Start).Milliseconds()
 	}
+	err := smartTransferError(d.readErr.Load(), d.writeErr.Load())
 	first := d.first.Load()
 	switch {
 	case s.ctx.Err() != nil || d.ConfigurationID != smartexternal.Default.Identity().ConfigurationID || s.selected.Load() != "":
@@ -121,23 +189,105 @@ func (d *smartDelivery) finish(s *Smart, t statistic.Tracker) {
 		d.Outcome = "mixed_destinations"
 	case info.DownloadDegraded():
 		d.Outcome = "degraded"
-	case info.Metadata.SmartBlock == "degraded" || info.Metadata.SmartBlock == "blocked" || errors.Is(err, context.Canceled) || errors.Is(err, net.ErrClosed) || isSmartDeadline(err):
+	case info.Metadata.SmartBlock == "degraded" || info.Metadata.SmartBlock == "blocked" || deliveryCanceled(err):
 		d.Outcome = "canceled"
-	case err != nil && !errors.Is(err, io.EOF):
+		if err != nil {
+			d.ErrorClass = deliveryErrorClass(err)
+		}
+	case err != nil && !errors.Is(err, io.EOF) && info.DownloadTotal.Load() == 0:
 		d.Outcome = "transport_error"
+	case first == 0 && info.DownloadTotal.Load() > 0 && err != nil && !errors.Is(err, io.EOF):
+		d.Outcome = "response_then_error"
+	case info.DownloadTotal.Load() == 0 && d.Network == "tcp":
+		d.Outcome = d.silentOutcome(info.UploadTotal.Load(), time.Now())
 	case first == 0 || info.DownloadTotal.Load() == 0:
 		d.Outcome = "unobserved"
 	default:
 		d.Outcome = "response"
+		if err != nil && !errors.Is(err, io.EOF) {
+			d.Outcome = "response_then_error"
+		}
 		ms := first - 1
 		d.FirstResponseMS = &ms
 		if d.windows > 0 {
 			d.SustainedRate = d.rateSum / float64(d.windows)
 		}
 	}
-	s.feedback.record(d)
+	if d.Outcome == "transport_error" || d.Outcome == "response_then_error" {
+		d.ErrorClass = deliveryErrorClass(err)
+	}
+	d.report(s, info.Metadata)
+}
+
+// A reset after substantial delivery is ambiguous. Keep its original
+// outcome and evaluate repeated resets only in the download window.
+func (d *smartDelivery) establishedTransfer() bool {
+	return d.Outcome == "response_then_error" && (d.Downloaded >= 256*1024 || d.LifetimeMS >= 30000 && d.Downloaded >= 16*1024)
+}
+
+func (d *smartDelivery) report(s *Smart, m *C.Metadata) {
+	d.pending.release()
+	now := time.Now()
+	if !d.started.IsZero() && (d.Outcome == "transport_error" || d.Outcome == "handshake_error" || d.Outcome == "no_response") {
+		d.FeedbackDelayMS = now.Sub(d.started).Milliseconds()
+	}
+	invalidate := s.streamResult(d, now)
+	if d.Network == "tcp" && d.business != "" && d.EndpointID != "" {
+		d.HealthAction = s.businessHealth().deliveryResult(d, now)
+		invalidate = invalidate || d.Outcome == "transport_error" || d.Outcome == "handshake_error" ||
+			d.HealthAction == "silent_burst_avoid" || d.HealthAction == "silent_avoid" || d.HealthAction == "interrupted_avoid" || downloadAvoided(d.HealthAction)
+	}
+	if invalidate && len(d.winner) > 0 && s.selected.Load() == "" && s.ctx.Err() == nil {
+		d.CacheInvalidated = s.store.InvalidateUnwrapResult(s.Name(), s.configName, d.cacheKey, d.winner)
+	}
+	if s.adaptive != nil && d.evaluable() && !d.establishedTransfer() {
+		if d.Network == "tcp" && d.EndpointID != "" && (d.Outcome == "response" || d.Outcome == "transport_error" || d.Outcome == "no_response" || d.Outcome == "handshake_error") {
+			s.businessHealth().confirm(nil, d.EndpointID, d.started, d.Outcome == "response", now)
+		}
+		stream := "delivery"
+		if d.Outcome != "response" {
+			stream = "delivery_failure"
+		}
+		d.SampleLimited = !s.adaptive.admitRoute(m, stream, d.EndpointID, now)
+		if !d.SampleLimited {
+			s.adaptive.record(d)
+			if d.Network != "tcp" || d.Outcome == "no_response" || d.Outcome == "degraded" {
+				s.adaptive.noteIncident(d, now)
+			}
+		}
+	}
+	if !d.SampleLimited {
+		s.feedback.record(d)
+	}
 	if statistic.SmartTrafficObservationEnabled() {
+		d.observeTermination(m, now)
 		logSmartDecision(d)
+	}
+}
+
+// Correlate anomalous closures within this process only. Keep target
+// identity out of the selection state and never log the address itself.
+var targetSeed = maphash.MakeSeed()
+
+func (d *smartDelivery) observeTermination(m *C.Metadata, now time.Time) {
+	switch d.Outcome {
+	case "no_response", "transport_error", "response_then_error", "canceled", "unobserved", "handshake_error":
+	default:
+		return
+	}
+	if d.mixed.Load() {
+		return
+	}
+	if written := d.written.Load(); !written.IsZero() && d.Downloaded == 0 && d.first.Load() == 0 && !now.Before(written) {
+		ms := now.Sub(written).Milliseconds()
+		d.UnansweredMS = &ms
+	}
+	if m == nil {
+		return
+	}
+	host, _, _ := smartexternal.TrafficScope(m)
+	if host != "" {
+		d.TargetTag = strconv.FormatUint(maphash.String(targetSeed, net.JoinHostPort(host, strconv.Itoa(int(m.DstPort)))), 16)
 	}
 }
 
@@ -167,12 +317,14 @@ type smartCalibration struct {
 }
 
 type smartResults struct {
-	Responses uint64  `json:"responses"`
-	Errors    uint64  `json:"errors"`
-	Transfers uint64  `json:"transfers"`
-	LatencyMS float64 `json:"response_ms"`
-	Rate      float64 `json:"sustained_bytes_per_second"`
-	last      time.Time
+	Silent      uint64  `json:"no_response,omitempty"`
+	Interrupted uint64  `json:"interrupted,omitempty"`
+	Responses   uint64  `json:"responses"`
+	Errors      uint64  `json:"errors"`
+	Transfers   uint64  `json:"transfers"`
+	LatencyMS   float64 `json:"response_ms"`
+	Rate        float64 `json:"sustained_bytes_per_second"`
+	last        time.Time
 }
 
 type smartFeedbackBucket struct {
@@ -197,8 +349,11 @@ func (f *smartFeedback) cache() *lru.LruCache[string, smartFeedbackBucket] {
 	return f.buckets
 }
 
+func (d *smartDelivery) evaluable() bool {
+	return d.Outcome == "handshake_error" || d.Outcome == "no_response" || d.Outcome == "response" || d.Outcome == "response_then_error" && d.FirstResponseMS != nil || d.Outcome == "degraded" || d.Outcome == "transport_error"
+}
 func (f *smartFeedback) record(d *smartDelivery) {
-	if d.Outcome != "response" && d.Outcome != "degraded" && d.Outcome != "transport_error" {
+	if !d.evaluable() {
 		return
 	}
 	now := time.Now()
@@ -215,19 +370,43 @@ func (f *smartFeedback) record(d *smartDelivery) {
 		if now.Sub(r.last) > feedbackLifetime {
 			*r = smartResults{}
 		}
-		r.last = now
-		if d.FirstResponseMS == nil {
-			r.Errors++
-			return b, false
-		}
-		r.Responses++
-		r.LatencyMS = feedbackAverage(r.LatencyMS, float64(*d.FirstResponseMS+d.SelectionMS), r.Responses)
-		if d.SustainedRate > 0 {
-			r.Transfers++
-			r.Rate = feedbackAverage(r.Rate, d.SustainedRate, r.Transfers)
-		}
+		r.observe(d)
 		return b, false
 	})
+}
+
+// Interrupted transfers have delivered bytes, but cannot establish reliable
+// latency or throughput. Bound their penalty below a no-response failure.
+func (r smartResults) count() uint64 { return r.Responses + r.Errors + r.Interrupted + r.Silent }
+
+func (r smartResults) failureCost() float64 {
+	total := r.count()
+	if total == 0 {
+		return 0
+	}
+	return (float64(r.Errors) + 0.25*float64(r.Interrupted) + 0.5*float64(r.Silent)) / float64(total)
+}
+
+func (r *smartResults) observe(d *smartDelivery) {
+	r.last = time.Now()
+	if d.Outcome == "no_response" {
+		r.Silent++
+		return
+	}
+	if d.Outcome == "response_then_error" {
+		r.Interrupted++
+		return
+	}
+	if d.FirstResponseMS == nil {
+		r.Errors++
+		return
+	}
+	r.Responses++
+	r.LatencyMS = feedbackAverage(r.LatencyMS, float64(*d.FirstResponseMS+d.SelectionMS), r.Responses)
+	if d.SustainedRate > 0 {
+		r.Transfers++
+		r.Rate = feedbackAverage(r.Rate, d.SustainedRate, r.Transfers)
+	}
 }
 
 // 只比较有足够近期交付样本的路径，不把未执行的原生排名当成反事实测量。
@@ -241,7 +420,7 @@ func (b smartFeedbackBucket) factors(purpose string, now time.Time) smartCalibra
 		if r.Responses < feedbackSamples || now.Sub(r.last) > feedbackLifetime {
 			return 0
 		}
-		if float64(r.Errors)/float64(r.Responses+r.Errors) > float64(base.Errors)/float64(base.Responses+base.Errors)+.1 {
+		if r.failureCost() > base.failureCost()+.1 {
 			return -1
 		}
 		if purpose == "download" || purpose == "media" {
@@ -294,3 +473,54 @@ func (f *smartFeedback) summary() map[string]smartFeedbackBucket {
 	}
 	return out
 }
+
+func deliveryErrorClass(err error) string {
+	switch {
+	case isSmartDeadline(err):
+		return "timeout"
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		return "unexpected_eof"
+	case errors.Is(err, io.EOF):
+		return "eof"
+	case errors.Is(err, syscall.ECONNRESET):
+		return "reset"
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return "refused"
+	case errors.Is(err, io.ErrClosedPipe):
+		return "closed_pipe"
+	case errors.Is(err, net.ErrClosed):
+		return "closed"
+	case errors.Is(err, syscall.ENETUNREACH):
+		return "network_unreachable"
+	case errors.Is(err, syscall.EHOSTUNREACH):
+		return "host_unreachable"
+	case errors.Is(err, syscall.ETIMEDOUT):
+		return "timeout"
+	case errors.Is(err, syscall.ECONNABORTED):
+		return "aborted"
+	case errors.Is(err, syscall.EPIPE):
+		return "broken_pipe"
+	default:
+		var op *net.OpError
+		if errors.As(err, &op) {
+			switch op.Op {
+			case "read":
+				return "read_error"
+			case "write":
+				return "write_error"
+			case "dial":
+				return "dial_error"
+			}
+		}
+		// Use fixed labels only. Error messages can contain addresses or credentials.
+		msg := strings.ToLower(err.Error())
+		for _, kind := range []string{"timeout", "closed", "reset", "broken pipe", "refused", "tls", "quic", "eof", "stream canceled", "authentication", "unreachable"} {
+			if strings.Contains(msg, kind) {
+				return strings.ReplaceAll(kind, " ", "_")
+			}
+		}
+		return "other"
+	}
+}
+
+func normalDelivery(m *C.Metadata) bool { return m.SmartBlock == "" || m.SmartBlock == "normal" }

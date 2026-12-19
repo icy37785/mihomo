@@ -818,7 +818,7 @@ func (w *ExitWatcher) MaybeProbe(parent context.Context, proxy C.Proxy) {
 	if !ok {
 		return
 	}
-	node := proxy.Name()
+	node := RouteID(proxy)
 	now := time.Now()
 	w.EnsureLoaded(node)
 	if !w.Due(node, exitRegionTTL, exitProbeRetryGap, now) {
@@ -966,7 +966,7 @@ func (w *ExitWatcher) Backfill(ctx context.Context, target string, proxies []C.P
 		if _, ok := p.(TargetExitProber); !ok {
 			continue
 		}
-		w.MaybeProbeTarget(ctx, p, target, p.Name(), host)
+		w.MaybeProbeTarget(ctx, p, target, RouteID(p), host)
 	}
 }
 

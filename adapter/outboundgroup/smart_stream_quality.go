@@ -1,0 +1,262 @@
+package outboundgroup
+
+import (
+	"math"
+	"time"
+
+	C "github.com/metacubex/mihomo/constant"
+)
+
+const (
+	streamMemory      = 45 * time.Minute
+	streamIssueWindow = 30 * time.Minute
+	streamFastRate    = 384 << 10
+)
+
+// A live speed signal is provisional. Only distinct completed transfers
+// contribute to the longer history for this CDN, transport and route.
+type streamStatus struct {
+	wave                           udpWave
+	lastReply, lastMiss, missUntil time.Time
+	pendingUntil                   time.Time
+	dials                          *streamDialHistory
+	until, fastUntil               time.Time
+	replyUntil, bulkUntil          time.Time
+	penaltyFlow                    string
+	lastIssue, priorIssue          time.Time
+	recent                         [8]streamProof
+	next                           int
+	promotions                     uint8
+}
+
+type streamProof struct {
+	short          bool
+	at             time.Time
+	rate           float64
+	bytes, firstMS int64
+}
+
+func (v *streamStatus) issue(start, now time.Time) {
+	v.replyUntil, v.bulkUntil = time.Time{}, time.Time{}
+	v.fastUntil = time.Time{}
+	if start.Before(v.lastIssue) {
+		return
+	}
+	v.priorIssue, v.lastIssue = v.lastIssue, now
+}
+
+func (v streamStatus) repeated(now time.Time) bool {
+	return !v.priorIssue.IsZero() && now.Sub(v.priorIssue) < streamIssueWindow
+}
+
+func (v streamStatus) avoided(now time.Time) bool {
+	return now.Before(v.missUntil) || now.Before(v.until) || v.repeated(now) && now.Sub(v.lastIssue) < 10*time.Minute
+}
+
+func (v streamStatus) unreliable(now time.Time) bool {
+	return !v.lastIssue.IsZero() && (now.Sub(v.lastIssue) < 15*time.Minute || v.repeated(now))
+}
+
+// Reliability dominates rate. A single burst cannot beat a proven transfer.
+// Cap throughput and byte credit so one very large transfer cannot dominate.
+func (v streamStatus) score(now time.Time) float64 {
+	if v.avoided(now) || v.unreliable(now) {
+		return -1
+	}
+	total, weight := 0., 0.
+	for _, p := range v.recent {
+		if p.at.IsZero() || !p.at.After(v.lastIssue) || now.Sub(p.at) >= streamMemory {
+			continue
+		}
+		w := math.Min(1, float64(p.bytes)/(8<<20))
+		if p.short {
+			w *= .5
+		}
+		total += w * math.Min(4, p.rate/streamFastRate) / (1 + float64(p.firstMS)/2000)
+		weight += w
+	}
+	score := 0.
+	if now.Before(v.replyUntil) {
+		score = .2
+	}
+	if now.Before(v.bulkUntil) {
+		score = .6
+	}
+	if now.Before(v.fastUntil) {
+		score = 1
+	}
+	if weight >= 1 && total/weight >= .75 {
+		score = 2 + total/weight
+	}
+	return score
+}
+
+// An old flow cannot cancel another connection's newer penalty.
+func (v *streamStatus) live(action string, d *smartDelivery, now time.Time) bool {
+	switch action {
+	case "media_udp_silent", "media_slow":
+		if action == "media_udp_silent" {
+			v.issue(d.started, now)
+		}
+		v.fastUntil = time.Time{}
+		v.until = now.Add(2 * time.Minute)
+		v.penaltyFlow = d.FlowID
+	case "media_recovered":
+		if v.penaltyFlow != d.FlowID || d.started.Before(v.lastIssue) {
+			return false
+		}
+		v.until = time.Time{}
+		v.penaltyFlow = ""
+		if !v.unreliable(now) {
+			v.fastUntil = now.Add(5 * time.Minute)
+		}
+	case "media_fast":
+		if v.avoided(now) || v.unreliable(now) || d.started.Before(v.lastIssue) {
+			return false
+		}
+		v.fastUntil = now.Add(5 * time.Minute)
+	default:
+		return false
+	}
+	return true
+}
+
+func (s *Smart) streamResult(d *smartDelivery, now time.Time) bool {
+	if d.stream == "" && d.Network == "udp" && d.business != "" && d.EndpointID != "" {
+		return s.udpReplyEvidence(d, now)
+	}
+	if d.stream == "" || d.EndpointID == "" {
+		return false
+	}
+	net := C.TCP
+	if d.Network == "udp" {
+		net = C.UDP
+	} else if d.Network != "tcp" {
+		return false
+	}
+	failed := d.Outcome == "handshake_error" || d.Outcome == "no_response" || d.Outcome == "transport_error" || d.Outcome == "response_then_error" && d.Downloaded >= 256<<10
+	responded := d.Outcome == "response" && d.FirstResponseMS != nil && *d.FirstResponseMS >= 0 && d.Downloaded > 0
+	// Keep the full connection overhead. Two independent short completions
+	// are the minimum to earn the credit of one full sustained transfer.
+	rate := d.SustainedRate
+	short := responded && rate == 0 && d.Downloaded >= 2<<20 && d.LifetimeMS >= 1000 && d.LifetimeMS <= 10000 && *d.FirstResponseMS < d.LifetimeMS
+	if short {
+		rate = float64(d.Downloaded) * 1000 / float64(d.LifetimeMS)
+		d.ShortRate = rate
+	}
+	proven := responded && d.Downloaded >= 1<<20 && rate > 0
+	weak := net == C.UDP && d.unanswered(now, 1200, 500*time.Millisecond)
+	if !weak && !failed && !proven && !(net == C.UDP && responded) {
+		return false
+	}
+	s.streams().Compute(streamKey{d.stream, d.EndpointID, net}, func(v streamStatus, _ bool) (streamStatus, bool) {
+		if weak {
+			failed = v.shortMiss(d, now)
+		} else if failed {
+			v.issue(d.started, now)
+		} else if !d.started.Before(v.lastIssue) {
+			if net == C.UDP {
+				v.mediaReply(d.started, now)
+				if d.udpDialMS > 0 {
+					// Cache readers hold immutable snapshots outside the lock.
+					var h streamDialHistory
+					if v.dials != nil {
+						h = *v.dials
+					}
+					h.add(now, d.udpDialMS)
+					v.dials = &h
+				}
+				if d.Downloaded >= 1<<20 && (rate == 0 || rate >= 192<<10) {
+					v.bulkUntil = now.Add(5 * time.Minute)
+				}
+			}
+			if !proven {
+				return v, false
+			}
+			v.recent[v.next] = streamProof{short: short, at: now, rate: rate, bytes: d.Downloaded, firstMS: *d.FirstResponseMS}
+			v.next = (v.next + 1) % len(v.recent)
+		}
+		return v, false
+	})
+	return failed
+}
+
+// Two independent, written but unanswered UDP associations qualify as
+// weak evidence only. A single cancellation or idle socket has no effect.
+func (v *streamStatus) shortMiss(d *smartDelivery, now time.Time) bool {
+	if d.started.Before(v.lastIssue) || d.started.Before(v.lastMiss) || d.started.Before(v.lastReply) || v.avoided(now) {
+		return false
+	}
+	repeat := !v.lastMiss.IsZero() && now.Sub(v.lastMiss) < 90*time.Second
+	v.lastMiss = now
+	prefix := "media_udp_short_"
+	if d.stream == "" {
+		prefix = "udp_"
+	}
+	d.HealthAction = prefix + "miss"
+	if repeat {
+		v.missUntil = now.Add(45 * time.Second)
+		d.HealthAction = prefix + "avoid"
+	}
+	return repeat
+}
+
+// Keep a recent large delivery above a small reply for backup selection,
+// without promoting it to first choice or overriding a failure.
+func (v streamStatus) backupScore(now time.Time) float64 {
+	score := v.score(now)
+	if score < 0 {
+		return score
+	}
+	if now.Before(v.bulkUntil.Add(10*time.Minute)) && score < .4 {
+		score = .4
+	}
+	if !v.lastMiss.IsZero() && now.Sub(v.lastMiss) < 90*time.Second && score < 1 {
+		return -.25
+	}
+	if score == 0 && now.Before(v.pendingUntil) {
+		return -.5
+	}
+	return score
+}
+
+func (v *streamStatus) mediaReply(start, now time.Time) {
+	if start.Before(v.lastIssue) || !v.confirmReply(start, now) {
+		return
+	}
+	v.pendingUntil = time.Time{}
+	v.replyUntil = now.Add(2 * time.Minute)
+}
+
+func (v *streamStatus) confirmReply(start, now time.Time) bool {
+	if start.Before(v.lastMiss) || start.Before(v.lastReply) {
+		return false
+	}
+	v.lastReply = now
+	v.lastMiss, v.missUntil = time.Time{}, time.Time{}
+	return true
+}
+
+// Plain UDP has no throughput target. Require two independent unanswered
+// writes within the same business policy and never promote a small reply.
+func (s *Smart) udpReplyEvidence(d *smartDelivery, now time.Time) (avoid bool) {
+	reply := d.Outcome == "response" && d.Downloaded > 0 && d.FirstResponseMS != nil
+	if d.mixed.Load() || !reply && !d.unanswered(now, 2400, 2*time.Second) {
+		return false
+	}
+	key := streamKey{"udp:" + d.business, d.EndpointID, C.UDP}
+	s.streams().Compute(key, func(v streamStatus, found bool) (streamStatus, bool) {
+		if reply {
+			v.confirmReply(d.started, now)
+			return v, !found
+		}
+		avoid = v.shortMiss(d, now)
+		return v, false
+	})
+	return
+}
+
+func (d *smartDelivery) unanswered(now time.Time, bytes int64, wait time.Duration) bool {
+	written := d.written.Load()
+	return d.Outcome == "unobserved" && d.Downloaded == 0 && d.first.Load() == 0 && !d.mixed.Load() && d.Uploaded >= bytes && !written.IsZero() && now.Sub(written) >= wait
+}

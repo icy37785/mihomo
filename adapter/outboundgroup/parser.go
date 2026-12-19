@@ -227,6 +227,15 @@ func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, provide
 		if err != nil {
 			return nil, err
 		}
+		if opt.AdaptivePoolSize > 0 && groupOption.Filter != "" {
+			for _, pd := range providers {
+				if hp, ok := pd.(interface{ PrioritizeHealthChecks(string) error }); ok {
+					if err := hp.PrioritizeHealthChecks(groupOption.Filter); err != nil {
+						return nil, fmt.Errorf("%s: %w", groupName, err)
+					}
+				}
+			}
+		}
 		opt.fallback = backup
 		return NewSmart(groupOption, opt, emptyFallback, providers)
 	default:

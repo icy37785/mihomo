@@ -7,28 +7,59 @@ import (
 
 	"github.com/metacubex/mihomo/component/smart"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/tunnel/statistic"
 )
 
 type smartPrioritySelection struct {
+	media    *streamAudit
 	entry    smart.UnwrapMap
 	reselect bool
 	eligible map[string]C.Proxy
 }
 
 func (s *Smart) eligibleMembers(metadata *C.Metadata, members []C.Proxy, udp bool) map[string]C.Proxy {
+	return s.eligibleAudited(metadata, members, udp, nil)
+}
+
+func (s *Smart) eligibleAudited(metadata *C.Metadata, members []C.Proxy, udp bool, audit map[string]int) map[string]C.Proxy {
+	return s.eligibleWithReasons(metadata, members, udp, audit, nil)
+}
+func (s *Smart) eligibleWithReasons(metadata *C.Metadata, members []C.Proxy, udp bool, audit map[string]int, reasons map[string]string) map[string]C.Proxy {
 	blocked := s.store.GetBlockedNodes(s.Name(), s.configName)
 	target, extra := failLookupTargets(metadata, udp)
 	failed, targetBlocked := s.store.GetHostStatus(s.Name(), s.configName, target, int(s.hostFailLimit.Load()), extra...)
 	now := time.Now()
+	idFor := s.memberIDs(members)
 	eligible := make(map[string]C.Proxy, len(members))
 	for _, p := range members {
 		name := p.Name()
 		delete(eligible, name)
-		if (udp && !p.SupportUDP()) || blocked[name] || (failed[name] != 0 && (!targetBlocked || failed[name] == 1)) ||
-			!p.AliveForTestUrl(s.testUrl) || s.exitWatch.Defer(metadata.WildcardTarget, name, now, smart.ProbeTimeout) {
-			continue
+		id := idFor(p)
+		failure := hostFailure(failed, name, id)
+		reason := ""
+		switch {
+		case udp && !p.SupportUDP():
+			reason = "unsupported"
+		case blocked[id]:
+			reason = "blocked"
+		case failure != 0 && (!targetBlocked || failure == 1):
+			reason = "target_blocked"
+		case !p.AliveForTestUrl(s.testUrl):
+			reason = "unhealthy"
+		case s.exitWatch.Defer(metadata.WildcardTarget, id, now, smart.ProbeTimeout):
+			reason = "exit_deferred"
+		default:
+			eligible[name] = p
 		}
-		eligible[name] = p
+		if reason != "" && reasons != nil {
+			reasons[name] = reason
+		}
+		if reason != "" && audit != nil {
+			audit[reason]++
+		}
+	}
+	if audit != nil {
+		audit["eligible"] = len(eligible)
 	}
 	return eligible
 }
@@ -143,13 +174,14 @@ func (s *Smart) adoptWinner(ctx context.Context, metadata *C.Metadata, p C.Proxy
 	if ctx.Err() != nil || s.ctx.Err() != nil || (fixed && selected != name) || (!fixed && selected != "") {
 		return nil
 	}
-	if !sameRecoveryMembers(s.GetProxies(false), members) || (!fixed && s.downloadCooling(metadata, name)) {
+	if !sameRecoveryMembers(s.GetProxies(false), members) || (!fixed && s.downloadCooling(metadata, routeID(p))) {
 		return nil
 	}
 	key := s.unwrapKey(metadata)
 	current, expired := s.store.GetUnwrapEntry(s.Name(), s.configName, key)
+	endpoint := routeID(p)
 	hardPriority := metadata.NetWork == C.TCP && !fixed && !s.prioritySortOnly && len(s.policyPriority) > 0
-	if len(cached) != 0 && len(current.Proxies) != 0 && &cached[0] == &current.Proxies[0] && cached[0] == name && !priority.reselect &&
+	if len(cached) != 0 && len(current.Proxies) != 0 && &cached[0] == &current.Proxies[0] && cached[0] == name && matchesWinner(p, current.EndpointID) && !priority.reselect &&
 		(!hardPriority || !current.SelectedAt.IsZero()) && !expired {
 		return current.Proxies
 	}
@@ -169,9 +201,32 @@ func (s *Smart) adoptWinner(ctx context.Context, metadata *C.Metadata, p C.Proxy
 			}
 		}
 	}
-	winner := s.store.PublishWinner(s.Name(), s.configName, key, cached, name, at, higher)
+	winner := s.store.PublishRouteWinner(s.Name(), s.configName, key, cached, name, endpoint, at, higher)
 	if winner != nil {
 		s.closeSameConnection(metadata, name, metadata.SmartTarget, false)
 	}
 	return winner
+}
+
+// A backup pool is already ordered by actual delivery, independent hops
+// and health. Native filtering may remove members but its probe-delay sort
+// must not undo that order. Honor pins and explicit priority policies.
+func (s *Smart) dialCandidates(ctx context.Context, m *C.Metadata, pool []C.Proxy, tcp bool) ([]C.Proxy, bool, bool, []string, smartPrioritySelection) {
+	selected, pinned, keep, cached, priority := s.selectCandidates(m, pool, tcp)
+	if tcp && s.adaptive == nil && s.selected.Load() == "" && streamScope(m) != "" && statistic.SmartTrafficObservationEnabled() {
+		priority.media = s.mediaAudit(m, s.GetProxies(false), pool, selected, time.Now())
+	}
+	if !keep && !priority.reselect && !s.isBackup(ctx) && (!pinned || len(cached) > 0) {
+		if ranked, changed := s.preferStreamAudited(m, pool, selected, pinned, priority.media); changed {
+			selected, pinned = ranked, false
+		}
+	}
+	if s.adaptive != nil && s.isBackup(ctx) && !pinned && len(s.policyPriority) == 0 && len(selected) > 1 && !s.suppressStats.Load() {
+		index := make(map[string]int, len(pool))
+		for i, p := range pool {
+			index[p.Name()] = i
+		}
+		sort.SliceStable(selected, func(i, j int) bool { return index[selected[i].Name()] < index[selected[j].Name()] })
+	}
+	return selected, pinned, keep, cached, priority
 }

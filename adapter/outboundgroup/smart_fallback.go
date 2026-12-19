@@ -57,6 +57,8 @@ type smartAttemptKey struct{}
 type smartAttempts struct {
 	owner *Smart
 	names map[string]bool
+	ids   map[string]bool
+	hops  map[string]bool
 }
 
 // Called by the election owner at launch, never by racing dial goroutines.
@@ -66,13 +68,27 @@ func (s *Smart) notePrimaryAttempt(ctx context.Context, proxy C.Proxy) {
 	}
 	if a, _ := ctx.Value(smartAttemptKey{}).(*smartAttempts); a != nil && a.owner == s {
 		a.names[proxy.Name()] = true
+		if s.adaptive != nil {
+			if a.ids == nil {
+				a.ids = make(map[string]bool)
+			}
+			a.ids[routeID(proxy)] = true
+		}
+		if hop := smartHop(proxy); hop != "" {
+			if a.hops == nil {
+				a.hops = map[string]bool{}
+			}
+			a.hops[hop] = true
+		}
 	}
 }
 
 type smartBackupKey struct{}
 type smartBackup struct {
+	ids   map[string]bool
 	group string
 	skip  map[string]bool
+	hops  map[string]bool
 }
 
 func (s *Smart) isBackup(ctx context.Context) bool {
@@ -81,17 +97,34 @@ func (s *Smart) isBackup(ctx context.Context) bool {
 }
 
 // Keep the provider snapshot for winner validation and filter only this request's candidates.
-func (s *Smart) dialMembers(ctx context.Context, touch, udp bool) ([]C.Proxy, []C.Proxy) {
+func (s *Smart) dialMembers(ctx context.Context, m *C.Metadata, touch, udp bool) ([]C.Proxy, []C.Proxy) {
 	b, _ := ctx.Value(smartBackupKey{}).(*smartBackup)
 	backup := s.isBackup(ctx)
-	if s.selected.Load() != "" || (!backup && s.fallback == nil) {
+	if s.adaptive == nil && (s.selected.Load() != "" || (!backup && s.fallback == nil)) {
 		all := s.GetProxies(touch)
-		return all, all
+		now := time.Now()
+		return all, s.streamCandidates(m, all, s.deliveryCandidates(m, all, all, now), now)
 	}
-	all := s.groupProxies(touch, false)
+	all := s.groupProxies(touch, !backup && s.fallback == nil)
+	if s.adaptive != nil && s.selected.Load() != "" {
+		return all, s.adaptiveCandidates(ctx, m, all, all, false)
+	}
+	var ids map[string]string
+	if backup && len(b.ids) > 0 && s.adaptive != nil {
+		ids = s.routes(all).ids
+	}
+	skipped := func(p C.Proxy) bool {
+		if b.skip[p.Name()] || len(b.ids) == 0 {
+			return b.skip[p.Name()]
+		}
+		if ids != nil {
+			return b.ids[ids[p.Name()]]
+		}
+		return b.ids[routeID(p)]
+	}
 	var kept []C.Proxy
 	for i, p := range all {
-		if backup && b.skip[p.Name()] || udp && !p.SupportUDP() || !p.AliveForTestUrl(s.testUrl) {
+		if backup && skipped(p) || udp && !p.SupportUDP() || !p.AliveForTestUrl(s.testUrl) {
 			if kept == nil {
 				kept = make([]C.Proxy, i, len(all))
 				copy(kept, all[:i])
@@ -100,10 +133,15 @@ func (s *Smart) dialMembers(ctx context.Context, touch, udp bool) ([]C.Proxy, []
 			kept = append(kept, p)
 		}
 	}
-	if kept != nil {
-		return all, kept
+	if kept == nil {
+		kept = all
 	}
-	return all, all
+	now := time.Now()
+	kept = s.streamCandidates(m, all, s.deliveryCandidates(m, all, kept, now), now)
+	if s.adaptive != nil {
+		kept = s.adaptiveCandidates(ctx, m, all, kept, !udp && m.Type != C.INNER)
+	}
+	return all, kept
 }
 
 // One primary election, then at most one handoff under the original deadline.
@@ -118,7 +156,16 @@ func withSmartFallback[T C.Connection](ctx context.Context, s *Smart, metadata *
 	f := s.fallback
 	attempts := &smartAttempts{owner: s, names: make(map[string]bool)}
 	if s.isBackup(ctx) {
-		for name := range ctx.Value(smartBackupKey{}).(*smartBackup).skip {
+		prev := ctx.Value(smartBackupKey{}).(*smartBackup)
+		attempts.ids = make(map[string]bool)
+		for id := range prev.ids {
+			attempts.ids[id] = true
+		}
+		attempts.hops = make(map[string]bool)
+		for hop := range prev.hops {
+			attempts.hops[hop] = true
+		}
+		for name := range prev.skip {
 			attempts.names[name] = true
 		}
 	}
@@ -154,7 +201,7 @@ func withSmartFallback[T C.Connection](ctx context.Context, s *Smart, metadata *
 		return zero, err
 	}
 	log.Debugln("[Smart] Fallback: group=[%s] backup=[%s] event=%s attempted=%d", s.Name(), f.group.Name(), event, len(attempts.names))
-	next := context.WithValue(ctx, smartBackupKey{}, &smartBackup{group: f.group.Name(), skip: attempts.names})
+	next := context.WithValue(ctx, smartBackupKey{}, &smartBackup{ids: attempts.ids, group: f.group.Name(), skip: attempts.names, hops: attempts.hops})
 	// Closure metrics read the tracker UUID assigned after delivery. Use
 	// the caller's metadata pointer for both successful paths.
 	*metadata = original
@@ -164,4 +211,9 @@ func withSmartFallback[T C.Connection](ctx context.Context, s *Smart, metadata *
 	}
 	conn.AppendToChains(s)
 	return conn, nil
+}
+
+func (s *Smart) sharedFailedHop(ctx context.Context, p C.Proxy) bool {
+	b, _ := ctx.Value(smartBackupKey{}).(*smartBackup)
+	return b != nil && b.group == s.Name() && b.hops[smartHop(p)]
 }

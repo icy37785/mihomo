@@ -2,6 +2,8 @@ package adapter
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -52,7 +54,8 @@ type internalProxyState struct {
 }
 
 type Proxy struct {
-	udpTrialID string
+	udpTrialID    string
+	routeResolver func(string) (C.Proxy, bool)
 	C.ProxyAdapter
 	healthMu sync.Mutex
 	alive    atomic.Bool
@@ -652,3 +655,26 @@ func (p *Proxy) statusRequest(ctx context.Context, rawURL string, extraHeader ht
 	resp, err := client.Do(req)
 	return resp, transport, err
 }
+
+// SmartDialerProxy identifies routes that depend on the same configured dialer.
+func (p *Proxy) SmartDialerProxy() string { return p.ProxyInfo().DialerProxy }
+
+// SmartRouteID uses routing attributes only. Neither authentication material
+// nor the server address is included in observations.
+func (p *Proxy) SmartRouteID() string {
+	h := sha256.New()
+	var current C.Proxy = p
+	seen := map[string]bool{}
+	for current != nil && !seen[current.Name()] {
+		seen[current.Name()] = true
+		info := current.ProxyInfo()
+		fmt.Fprintf(h, "%q:%d:%q:%q;", info.ProviderName, current.Type(), current.Addr(), info.DialerProxy)
+		q, ok := current.(*Proxy)
+		if !ok || q.routeResolver == nil || info.DialerProxy == "" {
+			break
+		}
+		current, _ = q.routeResolver(info.DialerProxy)
+	}
+	return hex.EncodeToString(h.Sum(nil)[:16])
+}
+func (p *Proxy) SmartProbeHistory(url string) []C.DelayHistory { return p.DelayHistoryForTestUrl(url) }

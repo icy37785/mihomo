@@ -52,6 +52,7 @@ var (
 
 type (
 	UnwrapMap struct {
+		EndpointID     string              `json:"-"`
 		Proxies        []string            `json:"proxies,omitempty"`
 		Ref            string              `json:"ref,omitempty"`
 		SelectedAt     time.Time           `json:"-"`
@@ -193,6 +194,14 @@ func (s *Store) GetPrefetchResult(group, config string, target string, isUDP boo
 	return nil, nil
 }
 
+// RouteID identifies a physical route across subscription renames.
+func RouteID(p C.Proxy) string {
+	if route, ok := p.(interface{ SmartRouteID() string }); ok {
+		return route.SmartRouteID()
+	}
+	return p.Name()
+}
+
 func (s *Store) StoreUnwrapResult(group, config string, target string, proxies []C.Proxy) {
 	if target == "" || len(proxies) == 0 {
 		return
@@ -204,7 +213,7 @@ func (s *Store) StoreUnwrapResult(group, config string, target string, proxies [
 	}
 
 	targetKey := FormatDBKey(config, group, target)
-	unwrapCache.SetIf(targetKey, UnwrapMap{Proxies: names}, func(current UnwrapMap, expires time.Time, found bool) bool {
+	unwrapCache.SetIf(targetKey, UnwrapMap{Proxies: names, EndpointID: RouteID(proxies[0])}, func(current UnwrapMap, expires time.Time, found bool) bool {
 		return !found || len(current.Proxies) == 0 || (expires.Before(time.Now()) && current.SelectedAt.IsZero())
 	})
 }
@@ -241,10 +250,14 @@ func (s *Store) PublishTCPWinner(group, config, target string, selected []string
 
 // PublishWinner 仅在选路快照未变化时发布已交付的出口，返回不可变的缓存身份。
 func (s *Store) PublishWinner(group, config, target string, selected []string, name string, at time.Time, higher map[string]struct{}) []string {
+	return s.PublishRouteWinner(group, config, target, selected, name, "", at, higher)
+}
+
+func (s *Store) PublishRouteWinner(group, config, target string, selected []string, name, endpoint string, at time.Time, higher map[string]struct{}) []string {
 	if target == "" {
 		return nil
 	}
-	next := UnwrapMap{Proxies: []string{name}, SelectedAt: at, EligibleHigher: higher}
+	next := UnwrapMap{EndpointID: endpoint, Proxies: []string{name}, SelectedAt: at, EligibleHigher: higher}
 	if unwrapCache.SetIf(FormatDBKey(config, group, target), next, func(current UnwrapMap, _ time.Time, _ bool) bool {
 		if len(selected) == 0 || len(current.Proxies) == 0 {
 			return len(selected) == len(current.Proxies)

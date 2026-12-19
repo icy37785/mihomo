@@ -1,7 +1,9 @@
 package outboundgroup
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"strings"
 	"sync"
@@ -12,6 +14,7 @@ import (
 	"github.com/metacubex/mihomo/component/smartexternal"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
+	"github.com/metacubex/mihomo/tunnel"
 	"github.com/metacubex/mihomo/tunnel/statistic"
 )
 
@@ -71,6 +74,7 @@ func (q *smartDownloadQuality) observe(before, now time.Time, up, down int64) (r
 }
 
 type smartDownloadObserver struct {
+	stream                                     streamSample
 	group                                      *Smart
 	proxy                                      C.Proxy
 	winner                                     []string
@@ -104,8 +108,13 @@ func (c *smartDownloadPacketConn) Upstream() any           { return c.PacketConn
 func (c *smartDownloadPacketConn) ReaderReplaceable() bool { return true }
 func (c *smartDownloadPacketConn) WriterReplaceable() bool { return c.observer.delivery == nil }
 func (c *smartDownloadPacketConn) WriteTo(data []byte, addr net.Addr) (int, error) {
-	c.observer.delivery.destination(addr)
-	return c.PacketConn.WriteTo(data, addr)
+	d := c.observer.delivery
+	d.destination(addr)
+	n, err := c.PacketConn.WriteTo(data, addr)
+	if err == nil && n > 0 && d != nil && d.written.Load().IsZero() {
+		d.written.CompareAndSwap(time.Time{}, time.Now())
+	}
+	return n, err
 }
 func (c *smartDownloadPacketConn) ObserveTraffic(tracker statistic.Tracker, now time.Time, closed bool) {
 	c.observer.observe(tracker, now, closed)
@@ -145,6 +154,9 @@ func (o *smartDownloadObserver) observe(tracker statistic.Tracker, now time.Time
 	o.closed = closed
 	up, down := info.UploadTotal.Load(), info.DownloadTotal.Load()
 	reason, rate, reference := o.quality.observe(o.last, now, up-o.upload, down-o.download)
+	if !closed {
+		o.observeStream(info, now, up, down, rate)
+	}
 	if o.delivery != nil {
 		o.delivery.sample(rate, o.quality.start.IsZero())
 	}
@@ -246,9 +258,10 @@ func (s *Smart) downloadCandidates(metadata *C.Metadata, members []C.Proxy) []C.
 	if smartMediaDomain(host) == "" {
 		return members
 	}
+	idFor := s.memberIDs(members)
 	var filtered []C.Proxy
 	for i, p := range members {
-		if _, cooling := s.downloadCooldown.Get(smartDownloadKey{host, family, metadata.DstPort, p.Name()}); cooling {
+		if _, cooling := s.downloadCooldown.Get(smartDownloadKey{host, family, metadata.DstPort, idFor(p)}); cooling {
 			if filtered == nil {
 				filtered = append(make([]C.Proxy, 0, len(members)), members[:i]...)
 			}
@@ -297,11 +310,12 @@ func (s *Smart) handleDownloadDegradation(tracker statistic.Tracker, proxy C.Pro
 		return
 	}
 	available := s.eligibleMembers(m, members, false)
-	key := smartDownloadKey{host, family, m.DstPort, proxy.Name()}
+	key := smartDownloadKey{host, family, m.DstPort, routeID(proxy)}
 	hasAlternative := false
-	for name := range available {
-		_, cooling := s.downloadCooldown.Get(smartDownloadKey{host, family, m.DstPort, name})
-		if name != proxy.Name() && !cooling && !s.exitWatch.Suspected(m.WildcardTarget, name) {
+	for _, alternative := range available {
+		id := routeID(alternative)
+		_, cooling := s.downloadCooldown.Get(smartDownloadKey{host, family, m.DstPort, id})
+		if id != routeID(proxy) && !cooling && !s.exitWatch.Suspected(m.WildcardTarget, id) {
 			hasAlternative = true
 			break
 		}
@@ -317,4 +331,30 @@ func (s *Smart) handleDownloadDegradation(tracker statistic.Tracker, proxy C.Pro
 			log.Debugln("[Smart] Close degraded download %s: %v", tracker.ID(), err)
 		}
 	}
+}
+
+// Called synchronously before the tunnel closes an untracked connection.
+// Do not manufacture a tracker or count the failure again on Close.
+func (c *smartDownloadConn) HandshakeFailed(m *C.Metadata, err error) {
+	o := c.observer
+	o.mu.Lock()
+	if o.closed || o.delivery == nil {
+		o.mu.Unlock()
+		return
+	}
+	o.closed = true
+	d, s := o.delivery, o.group
+	o.mu.Unlock()
+	switch {
+	case s.ctx.Err() != nil || d.ConfigurationID != smartexternal.Default.Identity().ConfigurationID || s.selected.Load() != "":
+		d.Outcome = "stale"
+	case errors.Is(err, context.Canceled) || errors.Is(err, net.ErrClosed):
+		d.Outcome = "canceled"
+	case tunnel.ShouldStopRetry(err):
+		d.Outcome = "request_error"
+	default:
+		d.Outcome = "handshake_error"
+		d.ErrorClass = deliveryErrorClass(err)
+	}
+	d.report(s, m)
 }

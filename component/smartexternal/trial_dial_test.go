@@ -154,7 +154,9 @@ func TestExternalRewardsUDPTimeoutHistory(t *testing.T) {
 	v = advance(122*time.Minute, "g", "udp")
 	check(v, "A", true)
 	newer := reserveTrialDial(t, s, Scope{Host: "trial.example", Identity: p.Identity, Network: "udp", Chains: []string{"g"}}, p.AsOf, "challenger")
-	s.RecordUDPTrial(newer, "B", "A", timeout, p.AsOf)
+	confirm := s.RecordUDPTrial(newer, "B", "A", timeout, p.AsOf)
+	check(newer, "A", true)
+	confirm(p.AsOf)
 	s.RecordUDPTrial(v, "A", "B", timeout, p.AsOf)
 	check(advance(123*time.Minute, "g", "udp"), "A", false)
 }

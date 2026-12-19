@@ -438,22 +438,27 @@ func (s *Store) GetNodeWeightRankingCache(group, config string) (NodeRank, error
 }
 
 func (s *Store) GetNodeWeightRanking(group, config, testUrl string, proxies []C.Proxy) (NodeRank, error) {
+	return s.GetRouteWeightRanking(group, config, testUrl, proxies, func(p C.Proxy) string { return p.Name() })
+}
+
+// GetRouteWeightRanking keeps internal history keys out of display rankings.
+func (s *Store) GetRouteWeightRanking(group, config, testUrl string, proxies []C.Proxy, nodeKey func(C.Proxy) string) (NodeRank, error) {
 	if len(proxies) == 0 {
 		return NodeRank{}, fmt.Errorf("no proxies provided")
 	}
 
 	resultItems := make([]NodeRankItem, 0, len(proxies))
 	proxyNames := make([]string, 0, len(proxies))
-	allNodes := make(map[string]struct{}, len(proxies))
+	allNodes := make(map[string]string, len(proxies))
 	aliveNodes := make(map[string]bool, len(proxies))
 	blockedNodes := s.GetBlockedNodes(group, config)
 	for _, p := range proxies {
 		name := p.Name()
 		proxyNames = append(proxyNames, name)
-		if p.AliveForTestUrl(testUrl) && !blockedNodes[name] {
+		if p.AliveForTestUrl(testUrl) && !blockedNodes[RouteID(p)] {
 			aliveNodes[name] = true
 		}
-		allNodes[name] = struct{}{}
+		allNodes[nodeKey(p)] = name
 	}
 
 	globalCacheParams.mutex.RLock()
@@ -471,8 +476,8 @@ func (s *Store) GetNodeWeightRanking(group, config, testUrl string, proxies []C.
 			limit = len(weights)
 		}
 		for i := 0; i < limit; i++ {
-			node := nodes[i]
-			if _, ok := allNodes[node]; !ok {
+			node, ok := allNodes[nodes[i]]
+			if !ok {
 				continue
 			}
 			if weights[i] < AllowedWeight {

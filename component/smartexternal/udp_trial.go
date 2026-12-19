@@ -17,19 +17,28 @@ func (h udpTrialHistory) delayed(now time.Time) bool {
 	return !h.timeouts[0].IsZero() && now.Before(h.timeouts[0].Add(udpTrialWindow))
 }
 
-// Only the UDP trial coordinator calls this after delivering a channel.
-// A newer successful preference or alternate also clears prior timeouts.
-// Keep ordering across reloads, but reject late results from old snapshots.
-func (s *Store) RecordUDPTrial(v Selection, preferred, winner, reason string, now time.Time) {
+// Socket handoff confirms a preferred timeout, but only a reply on the
+// delivered socket can clear it. Retain no selection or candidate snapshot.
+func (s *Store) RecordUDPTrial(v Selection, preferred, winner, reason string, now time.Time) func(time.Time) {
+	group, order, scope := trialGroupKey(v.scope), v.udpOrder, v.trialScope
+	current := func(at time.Time) bool {
+		return order != 0 && scope != nil && !s.policyDisabled && s.trials[group] == scope && s.snapshot.Mode == "apply" && at.Before(s.snapshot.AsOf.Add(Lifetime))
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if v.udpOrder == 0 || v.trialScope == nil || s.policyDisabled || s.trials[trialGroupKey(v.scope)] != v.trialScope || s.snapshot.Mode != "apply" || !now.Before(s.snapshot.AsOf.Add(Lifetime)) {
-		return
+	if !current(now) || winner == "" || v.scope.Network != "udp" {
+		return nil
 	}
-	if preferred != winner && (reason == "preferred_attempt_timeout" || reason == "preferred_error") {
-		s.updateUDPTrial(udpTrialKey{trialGroupKey(v.scope), preferred}, v.udpOrder, reason == "preferred_attempt_timeout", now)
+	if preferred != winner && reason == "preferred_attempt_timeout" {
+		s.updateUDPTrial(udpTrialKey{group, preferred}, order, true, now)
 	}
-	s.updateUDPTrial(udpTrialKey{trialGroupKey(v.scope), winner}, v.udpOrder, false, now)
+	return func(at time.Time) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if current(at) && !at.Before(now) {
+			s.updateUDPTrial(udpTrialKey{group, winner}, order, false, at)
+		}
+	}
 }
 
 func (s *Store) updateUDPTrial(k udpTrialKey, order uint64, timeout bool, now time.Time) {

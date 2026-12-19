@@ -45,7 +45,7 @@ func (s *Smart) DialDoHBackup(ctx context.Context, metadata *C.Metadata, exclude
 	eligible := proxies[:0]
 	for _, proxy := range proxies {
 		name := proxy.Name()
-		if !blocked[name] && failures[name] == 0 && !s.exitWatch.Defer(metadata.WildcardTarget, name, now, smart.ProbeTimeout) {
+		if !blocked[routeID(proxy)] && hostFailure(failures, name, routeID(proxy)) == 0 && !s.exitWatch.Defer(metadata.WildcardTarget, routeID(proxy), now, smart.ProbeTimeout) {
 			eligible = append(eligible, proxy)
 		}
 	}

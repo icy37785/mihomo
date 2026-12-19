@@ -136,6 +136,11 @@ func (s *Smart) beginElection(ctx context.Context, m *C.Metadata, members []C.Pr
 			for n := range leader.attempted {
 				a.names[n] = true
 			}
+			for _, p := range leader.state.members {
+				if leader.attempted[p.Name()] {
+					s.notePrimaryAttempt(ctx, p)
+				}
+			}
 			err = leader.failure
 		}
 	case <-timer.C:
@@ -154,8 +159,16 @@ func (s *Smart) completeElection(flight *smartElection, published bool, failure 
 	state := flight.state
 	m := flight.metadata
 	if published {
-		current, _ := s.store.GetUnwrapResult(s.Name(), s.configName, s.unwrapKey(m))
-		published = len(current) > 0 && sameRecoveryMembers(s.GetProxies(false), state.members) && !s.downloadCooling(m, current[0])
+		current, _ := s.store.GetUnwrapEntry(s.Name(), s.configName, s.unwrapKey(m))
+		published = false
+		if len(current.Proxies) > 0 && sameRecoveryMembers(s.GetProxies(false), state.members) {
+			for _, p := range state.members {
+				if p.Name() == current.Proxies[0] {
+					published = matchesWinner(p, current.EndpointID) && !s.downloadCooling(m, routeID(p))
+					break
+				}
+			}
+		}
 	}
 	e := &s.elections
 	e.mu.Lock()

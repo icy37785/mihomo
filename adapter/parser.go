@@ -256,6 +256,7 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
 
 	proxy = outbound.NewAutoCloseProxyAdapter(proxy)
 	p := NewProxy(proxy, proxyMetadata.Hidden)
+	p.routeResolver = opt.DialerProxyResolver
 	p.udpTrialID = udpTrialIdentity(mapping, opt.ProviderName)
 	return p, nil
 }
