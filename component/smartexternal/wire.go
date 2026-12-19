@@ -123,9 +123,13 @@ type PreferredEvidence struct {
 // SelectionComparison describes one decision using the candidates and cache
 // already inspected for this request. Rankings are pre-dial preferences.
 type SelectionComparison struct {
-	UDPPreferredID   string `json:"udp_preferred_id,omitempty"`
-	UDPWinnerID      string `json:"udp_winner_id,omitempty"`
-	UDPDeprioritized int    `json:"udp_deprioritized,omitempty"`
+	CandidateEndpointIDs []string `json:"candidate_endpoint_ids,omitempty"`
+	CandidateNodes       []string `json:"candidate_nodes,omitempty"`
+	PreferredEndpointID  string   `json:"preferred_endpoint_id,omitempty"`
+	DeliveredEndpointID  string   `json:"delivered_endpoint_id,omitempty"`
+	UDPPreferredID       string   `json:"udp_preferred_id,omitempty"`
+	UDPWinnerID          string   `json:"udp_winner_id,omitempty"`
+	UDPDeprioritized     int      `json:"udp_deprioritized,omitempty"`
 	// The actual first choice after deprioritization is UDPPreferredID.
 	UDPFirstBeforeID string `json:"udp_first_before_id,omitempty"`
 

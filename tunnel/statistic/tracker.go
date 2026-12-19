@@ -53,7 +53,24 @@ type TrackerInfo struct {
 	RulePayload      string       `json:"rulePayload"`
 	MaxUploadRate    atomic.Int64 `json:"maxUploadRate"`
 	MaxDownloadRate  atomic.Int64 `json:"maxDownloadRate"`
+	firstRelayEnd    atomic.Uint32
 	downloadDegraded atomic.Bool
+}
+
+// The first completed copy is directional evidence, not proof of intent.
+func (i *TrackerInfo) NoteRelayEnd(upload bool, err error) {
+	code := uint32(1)
+	if !upload {
+		code += 2
+	}
+	if err != nil {
+		code++
+	}
+	i.firstRelayEnd.CompareAndSwap(0, code)
+}
+
+func (i *TrackerInfo) FirstRelayEnd() string {
+	return [...]string{"", "upload_eof", "upload_error", "download_eof", "download_error"}[i.firstRelayEnd.Load()]
 }
 
 func (i *TrackerInfo) MarkDownloadDegraded() { i.downloadDegraded.Store(true) }

@@ -11,6 +11,7 @@ import (
 	N "github.com/metacubex/mihomo/common/net"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
+	"github.com/metacubex/mihomo/tunnel/statistic"
 )
 
 type packetSender struct {
@@ -218,5 +219,9 @@ func closeAllLocalCoon(lAddr string) {
 }
 
 func handleSocket(inbound, outbound net.Conn) {
+	if t, ok := outbound.(statistic.Tracker); ok && statistic.SmartTrafficObservationEnabled() {
+		N.RelayObserved(inbound, outbound, t.Info().NoteRelayEnd)
+		return
+	}
 	N.Relay(inbound, outbound)
 }

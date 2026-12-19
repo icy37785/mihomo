@@ -219,6 +219,11 @@ type Metadata struct {
 	ExitGeoIP      string     `json:"exitGeoIP"`      // ExitGeoIP is the region the node chosen by the smart group really lands in
 	ExitIPASN      string     `json:"exitIPASN"`      // ExitIPASN is the network the node chosen by the smart group runs on
 
+	SmartRouteScope            string `json:"-"`
+	SmartBusiness              string `json:"-"`
+	SmartRequestID             string `json:"-"`
+	SmartAttempt               int    `json:"-"`
+	SmartService               string `json:"-"`
 	ObservationHost            string `json:"-"`
 	ObservationConfigurationID string `json:"-"`
 

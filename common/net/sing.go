@@ -67,6 +67,12 @@ func closeWrite(writer io.Closer) error {
 // Relay copies between left and right bidirectionally.
 // like [bufio.CopyConn] but remove unneeded [context.Context] handle and the cost of [task.Group]
 func Relay(leftConn, rightConn net.Conn) {
+	RelayObserved(leftConn, rightConn, nil)
+}
+
+// RelayObserved reports both copy completions before propagating closure.
+// The callback may run concurrently and must not block.
+func RelayObserved(leftConn, rightConn net.Conn, done func(upload bool, err error)) {
 	defer func() {
 		_ = leftConn.Close()
 		_ = rightConn.Close()
@@ -75,6 +81,9 @@ func Relay(leftConn, rightConn net.Conn) {
 	ch := make(chan struct{})
 	go func() {
 		_, err := bufio.Copy(leftConn, rightConn)
+		if done != nil {
+			done(false, err)
+		}
 		if err == nil {
 			_ = closeWrite(leftConn)
 		} else {
@@ -84,6 +93,9 @@ func Relay(leftConn, rightConn net.Conn) {
 	}()
 
 	_, err := bufio.Copy(rightConn, leftConn)
+	if done != nil {
+		done(true, err)
+	}
 	if err == nil {
 		_ = closeWrite(rightConn)
 	} else {

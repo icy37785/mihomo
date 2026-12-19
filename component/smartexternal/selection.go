@@ -16,8 +16,10 @@ import (
 
 type requestKey struct{}
 type requestScopes struct {
-	mu   sync.Mutex
-	seen map[string]bool
+	mu       sync.Mutex
+	seen     map[string]bool
+	smart    bool
+	excluded map[string]map[string]bool
 }
 
 // Tunnel retries and UDP cooldown reselections reuse the same request budget.
@@ -27,6 +29,50 @@ func WithRequest(ctx context.Context) context.Context {
 	}
 	return context.WithValue(ctx, requestKey{}, &requestScopes{})
 }
+
+// A request can cross selectors, backups and retry attempts before the
+// tunnel knows whether a Smart group participated.
+func MarkSmart(ctx context.Context) {
+	if r, _ := ctx.Value(requestKey{}).(*requestScopes); r != nil {
+		r.mu.Lock()
+		r.smart = true
+		r.mu.Unlock()
+	}
+}
+func UsedSmart(ctx context.Context) bool {
+	r, _ := ctx.Value(requestKey{}).(*requestScopes)
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.smart
+}
+
+// SetRetryExclusions publishes an immutable set for this tunnel request only.
+func SetRetryExclusions(ctx context.Context, group string, ids map[string]bool) bool {
+	r, _ := ctx.Value(requestKey{}).(*requestScopes)
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.excluded == nil {
+		r.excluded = make(map[string]map[string]bool)
+	}
+	r.excluded[group] = ids
+	return true
+}
+func RetryExclusions(ctx context.Context, group string) map[string]bool {
+	r, _ := ctx.Value(requestKey{}).(*requestScopes)
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.excluded[group]
+}
+
 func firstRequest(ctx context.Context, key string) bool {
 	r, _ := ctx.Value(requestKey{}).(*requestScopes)
 	if r == nil {

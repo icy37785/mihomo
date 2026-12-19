@@ -480,6 +480,9 @@ func handleUDPConn(packet C.PacketAdapter) {
 			defer cancel()
 			ctx = smartexternal.WithRequest(ctx)
 			dialMetadata.ObservationHost = metadata.Host
+			if proxy.Type() != C.Smart {
+				dialMetadata.SmartBusiness = proxy.Name()
+			}
 			rawPc, err := retry(ctx, func(ctx context.Context) (C.PacketConn, error) {
 				return proxy.ListenPacketContext(ctx, dialMetadata)
 			}, func(err error) {
@@ -595,7 +598,12 @@ func handleTCPConn(connCtx C.ConnContext) {
 	defer cancel()
 	ctx = smartexternal.WithRequest(ctx)
 	dialMetadata.ObservationHost = metadata.Host
+	if proxy.Type() != C.Smart {
+		dialMetadata.SmartBusiness = proxy.Name()
+	}
+	dialMetadata.SmartRequestID = utils.NewUUIDV4().String()
 	remoteConn, err := retry(ctx, func(ctx context.Context) (remoteConn C.Conn, err error) {
+		dialMetadata.SmartAttempt++
 		remoteConn, err = proxy.DialContext(ctx, dialMetadata)
 		if err != nil {
 			return
@@ -619,6 +627,10 @@ func handleTCPConn(connCtx C.ConnContext) {
 			peekBytes, _ = conn.Peek(conn.Buffered())
 			_, err = remoteConn.Write(peekBytes)
 			if err != nil {
+				// A failed deferred handshake never reaches NewTCPTracker.
+				if observer, ok := N.FindUpstream[interface{ HandshakeFailed(*C.Metadata, error) }](remoteConn, nil); ok {
+					observer.HandshakeFailed(dialMetadata, err)
+				}
 				return
 			}
 			if peekLen = len(peekBytes); peekLen > 0 {
@@ -629,6 +641,13 @@ func handleTCPConn(connCtx C.ConnContext) {
 	}, func(err error) {
 		logMetadataErr(metadata, rule, proxy, err)
 	})
+	if statistic.SmartTrafficObservationEnabled() && smartexternal.UsedSmart(ctx) {
+		result := "stream_ready"
+		if err != nil {
+			result = "dial_failed"
+		}
+		log.Debugln(`[SmartDecision] {"event":"smart_request_end","flow_id":"%s","request_id":"%s","attempt":%d,"result":"%s"}`, dialMetadata.SmartRequestID, dialMetadata.SmartRequestID, dialMetadata.SmartAttempt, result)
+	}
 	if err != nil {
 		return
 	}

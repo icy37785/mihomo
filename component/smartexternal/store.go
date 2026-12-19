@@ -244,6 +244,9 @@ type Scope struct {
 	Chains                                 []string
 }
 type Decision struct {
+	CandidateAudit       map[string]int       `json:"candidate_audit,omitempty"`
+	RequestID            string               `json:"request_id,omitempty"`
+	Attempt              int                  `json:"attempt,omitempty"`
 	RequestPolicyVersion string               `json:"request_policy_version,omitempty"`
 	RequestPurpose       string               `json:"request_purpose,omitempty"`
 	RequestFactor        float64              `json:"request_factor,omitempty"`
