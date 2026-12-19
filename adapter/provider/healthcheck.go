@@ -33,6 +33,9 @@ type HealthCheck struct {
 	extra          map[string]*extraOption
 	mu             sync.Mutex
 	proxies        []C.Proxy
+	priority       map[string]*regexp2.Regexp
+	batch          context.Context
+	stopBatch      context.CancelFunc
 	interval       time.Duration
 	lazy           bool
 	expectedStatus utils.IntRanges[uint16]
@@ -62,6 +65,13 @@ func (hc *HealthCheck) process() {
 }
 
 func (hc *HealthCheck) setProxies(proxies []C.Proxy) {
+	hc.mu.Lock()
+	defer hc.mu.Unlock()
+	if hc.stopBatch != nil {
+		hc.stopBatch()
+	}
+	hc.batch, hc.stopBatch = context.WithCancel(hc.ctx)
+	hc.singleDo = singledo.NewSingle[struct{}](time.Second)
 	hc.proxies = proxies
 }
 
@@ -120,12 +130,50 @@ func (hc *HealthCheck) touch() {
 	hc.lastTouch.Store(time.Now())
 }
 
-func (hc *HealthCheck) check() {
-	if len(hc.proxies) == 0 {
-		return
+// Only reorder the probe snapshot. The provider order determines group
+// membership and must remain unchanged.
+func (hc *HealthCheck) probeOrder() []C.Proxy {
+	if len(hc.priority) == 0 {
+		return hc.proxies
 	}
+	var early, other []C.Proxy
+	for _, p := range hc.proxies {
+		match := false
+		for _, re := range hc.priority {
+			ok, err := re.MatchString(p.Name())
+			if err != nil {
+				log.Warnln("health check priority filter: %v", err)
+				continue
+			}
+			if ok {
+				match = true
+				break
+			}
+		}
+		if match {
+			early = append(early, p)
+		} else {
+			other = append(other, p)
+		}
+	}
+	return append(early, other...)
+}
 
-	_, _, _ = hc.singleDo.Do(func() (struct{}, error) {
+func (hc *HealthCheck) check() {
+	hc.mu.Lock()
+	single, ctx := hc.singleDo, hc.batch
+	if ctx == nil {
+		ctx = hc.ctx
+	}
+	hc.mu.Unlock()
+	_, _, _ = single.Do(func() (struct{}, error) {
+		hc.mu.Lock()
+		if ctx.Err() != nil || len(hc.proxies) == 0 {
+			hc.mu.Unlock()
+			return struct{}{}, nil
+		}
+		proxies := hc.probeOrder()
+		hc.mu.Unlock()
 		id := utils.NewUUIDV4().String()
 		log.Debugln("Start New Health Checking {%s}", id)
 		b := new(errgroup.Group)
@@ -133,12 +181,12 @@ func (hc *HealthCheck) check() {
 
 		// execute default health check
 		option := &extraOption{filters: nil, expectedStatus: hc.expectedStatus}
-		hc.execute(b, hc.url, id, option)
+		hc.execute(ctx, proxies, b, hc.url, id, option)
 
 		// execute extra health check
 		if len(hc.extra) != 0 {
 			for url, option := range hc.extra {
-				hc.execute(b, url, id, option)
+				hc.execute(ctx, proxies, b, url, id, option)
 			}
 		}
 		_ = b.Wait()
@@ -147,7 +195,7 @@ func (hc *HealthCheck) check() {
 	})
 }
 
-func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extraOption) {
+func (hc *HealthCheck) execute(batch context.Context, proxies []C.Proxy, b *errgroup.Group, url, uid string, option *extraOption) {
 	url = strings.TrimSpace(url)
 	if len(url) == 0 {
 		log.Debugln("Health Check has been skipped due to testUrl is empty, {%s}", uid)
@@ -168,7 +216,10 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
 		}
 	}
 
-	for _, proxy := range hc.proxies {
+	for _, proxy := range proxies {
+		if batch.Err() != nil {
+			return
+		}
 		// skip proxies that do not require health check
 		if filterReg != nil {
 			if match, _ := filterReg.MatchString(proxy.Name()); !match {
@@ -178,7 +229,7 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
 
 		p := proxy
 		b.Go(func() error {
-			ctx, cancel := context.WithTimeout(hc.ctx, hc.timeout)
+			ctx, cancel := context.WithTimeout(batch, hc.timeout)
 			defer cancel()
 			log.Debugln("Health Checking, proxy: %s, url: %s, id: {%s}", p.Name(), url, uid)
 			_, _ = p.URLTest(ctx, url, expectedStatus)
@@ -201,9 +252,11 @@ func NewHealthCheck(proxies []C.Proxy, url string, timeout uint, interval uint, 
 		timeout = 5000
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	batch, stopBatch := context.WithCancel(ctx)
 
 	return &HealthCheck{
-		ctx:            ctx,
+		ctx:   ctx,
+		batch: batch, stopBatch: stopBatch,
 		ctxCancel:      cancel,
 		proxies:        proxies,
 		url:            url,

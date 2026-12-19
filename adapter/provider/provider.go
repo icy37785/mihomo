@@ -120,6 +120,27 @@ func (bp *baseProvider) HealthCheckURL() string {
 	return bp.healthCheck.url
 }
 
+// PrioritizeHealthChecks changes scheduling only, never adds a probe URL.
+func (bp *baseProvider) PrioritizeHealthChecks(filter string) error {
+	hc := bp.healthCheck
+	hc.mu.Lock()
+	defer hc.mu.Unlock()
+	if hc.priority == nil {
+		hc.priority = make(map[string]*regexp2.Regexp)
+	}
+	for _, part := range strings.Split(filter, "`") {
+		if part == "" || hc.priority[part] != nil {
+			continue
+		}
+		re, err := regexp2.Compile(part, regexp2.None)
+		if err != nil {
+			return err
+		}
+		hc.priority[part] = re
+	}
+	return nil
+}
+
 func (bp *baseProvider) RegisterHealthCheckTask(url string, expectedStatus utils.IntRanges[uint16], filter string, interval uint) {
 	bp.healthCheck.registerHealthCheckTask(url, expectedStatus, filter, interval)
 }
