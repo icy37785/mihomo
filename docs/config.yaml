@@ -1780,6 +1780,7 @@ proxy-groups:
   # - name: "smart-auto"
   #   type: smart
   #   use: [provider1]
+  #   adaptive-pool-size: 3 # 0 关闭，1–10 限制自动选路的候选数，备援组独立配置
   #   fallback-group: smart-all # 可选，须另行定义该 Smart 组，且不能列入本组成员
   #   fallback-on: [no-eligible-candidate, dial-failed] # 与 fallback-group 配对，可单选
   #   policy-priority: "HK:2;JP:1"

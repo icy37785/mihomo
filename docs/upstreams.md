@@ -256,6 +256,16 @@ revision 作为 `base_revision`。支持 `observe`／`positive_bandwidth_v2`
 本地基准 `8f365e19`，维护库 `9e94cc6`。本轮适配 A42–A47，沿用本地请求主机校验、地址族隔离和原生选举。
 
 - **条件备援**。在主 Smart 组中同时设置 `fallback-group: smart-all` 与 `fallback-on: [no-eligible-candidate, dial-failed]`。目标必须是单独定义的 Smart 组，配置解析会检查循环依赖。两种事件可单选。前者涵盖空 Provider 和无健康候选，显式 REJECT 仍是出口。后者给主池分配最多一半剩余时间。TCP 建连或 UDP 通道交付后不再触发备援。手动固定、取消和策略拒绝均不转交。自动备援按名称跳过本轮已启动的出口，备援成功只更新备援组的 winner。组状态提供 `fallbackGroup` 和 `fallbackOn`。
-- **UDP 探索**。带有效 `x-localclash-source` 的端点使用进程内 HMAC 标识。两小时内连续三次首选超时且替补交付后，优先尝试其他合格出口，仍保留最后一个可用出口。成功或明确传输错误中断超时序列。记录按组隔离，配置重载时保留，进程重启或关闭奖励后清空。回执用 `udp_first_before_id`、`udp_preferred_id`、`udp_winner_id` 和 `udp_deprioritized` 表示降序前后首选、交付端点和降序数量。
+- **UDP 探索**。带有效 `x-localclash-source` 的端点使用进程内 HMAC 标识。两小时内三次首选超时且替补交付后，优先尝试其他合格出口，仍保留最后一个可用出口。只有较新胜出通道在成功写入后收到有效回包才清除超时记录。记录按组隔离，配置重载时保留，进程重启或关闭奖励后清空。回执用 `udp_first_before_id`、`udp_preferred_id`、`udp_winner_id` 和 `udp_deprioritized` 表示降序前后首选、交付端点和降序数量。
 - **带宽证据**。`general` 请求与 `known_bandwidth` 证据的来源和主机均已知且均不同时，范围系数为 0.25。控制器通过 `supports_bandwidth_proof_id` 声明支持可选的不可变证据 ID。每份快照内的 `bandwidth_proof_id` 须唯一且为 64 位小写十六进制。同来源、跨主机的未分类证据在过去 30 秒内已为同一目的主机交付三次普通 general 首选后，额外乘 0.5。替补成功仍计入原首选，探索不计数。缺少 ID 时不做复用折扣。`selection_comparison.weights` 提供同一候选集的名次、权重差和折扣前首位。
 - **TCP 探索**。备用启动等待取剩余期限一半和 2 秒上限的较小值。按配置、组、节点统计最近 30 分钟内最多 16 次完整 2 秒计划的交付。至少 8 次后，竞速落败率达到 40% 或 60% 时，上限分别降至 1750 或 1500 ms。缩短三次后恢复 2 秒复测。明确传输错误、期限不足与缩短后的结果不写入基准。回执的 `tcp_trial_wait` 记录样本、落败数、上限与计划等待时间。
+
+### Smart 线路身份与交付反馈
+
+维护仓库对照至 `eb7d2e5`。本地按功能适配，未直接套用补丁栈。
+
+- `3dfbffb` 的线路指纹用于区分同名换线与同线改名。手动操作仍按节点名生效。
+- `6d1963f` 的交接与缓存版本检查对应本地 `InvalidateUnwrapResult`。迟到的失败只能撤销该次请求持有的版本。
+- `fee478c` 的 UDP 试用反馈用于区分通道交付和真实回包。本地保留已有的组内三次超时门槛，复用现有历史表。普通组的短期无回包判断按业务隔离。
+
+配置含义、模块边界、反馈时序和验证方法见 [Smart 选路与交付](smart-routing.md)。
