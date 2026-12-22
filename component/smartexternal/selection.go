@@ -147,6 +147,9 @@ func routeKey(source, host, net, family string, groups []string) string {
 	return string(data)
 }
 
+// Trial rotation belongs to the group, independent of proof expiry.
+const rotationLifetime = 5 * time.Minute
+
 type trialState struct {
 	lastUsed      time.Time
 	requests      uint64
@@ -229,7 +232,7 @@ func (s *Store) indexRoutes(now time.Time) {
 		s.trials = map[string]*trialState{}
 	}
 	for key, state := range s.trials {
-		if s.snapshot.Mode != "apply" || !now.Before(state.lastUsed.Add(Lifetime)) {
+		if s.snapshot.Mode != "apply" || !now.Before(state.lastUsed.Add(rotationLifetime)) {
 			delete(s.trials, key)
 		}
 	}

@@ -134,3 +134,45 @@ func TestSmartActualDialFailuresDemoteAcrossTargets(t *testing.T) {
 	}
 	require.EqualValues(t, 2, attempts.Load())
 }
+
+func TestSmartCachedList(t *testing.T) {
+	for _, mode := range []string{"stall", "healthy", "error"} {
+		t.Run(mode, func(t *testing.T) {
+			var backups atomic.Int32
+			slow := tcpContractExit("first", func(ctx context.Context, _ *C.Metadata) (C.Conn, error) {
+				switch mode {
+				case "healthy":
+					return tcpContractConn("first"), nil
+				case "error":
+					return nil, errors.New("dial failed")
+				}
+				<-ctx.Done()
+				return nil, ctx.Err()
+			})
+			peer := tcpContractExit("peer", func(context.Context, *C.Metadata) (C.Conn, error) {
+				backups.Add(1)
+				return tcpContractConn("peer"), nil
+			})
+			all := []C.Proxy{slow, peer, contractEchoProxy(t, "third")}
+			s := newTCPContractGroup(t, all...)
+			m := fallbackMetadata()
+			m.SmartAttempt = 1
+			s.selectCandidates(m, all, true)
+			s.store.StoreUnwrapResult(s.Name(), s.configName, s.unwrapKey(m), all)
+			candidates, pinned, _, _, _ := s.dialCandidates(t.Context(), m, all, true)
+			require.True(t, pinned)
+			require.Len(t, candidates, 3)
+			ctx, cancel := context.WithTimeout(t.Context(), 700*time.Millisecond)
+			defer cancel()
+			c, err := s.DialContext(ctx, m)
+			require.NoError(t, err)
+			if mode == "healthy" {
+				require.Zero(t, backups.Load())
+				requireTCPContractPayload(t, c, "first")
+				return
+			}
+			require.EqualValues(t, 1, backups.Load())
+			requireTCPContractPayload(t, c, "peer")
+		})
+	}
+}

@@ -441,17 +441,19 @@ func (s *Smart) dialSmartTCP(ctx context.Context, metadata *C.Metadata, initial 
 			stages = stages[1:]
 			stages[0].begin = 0
 		}
-		hedge := business && len(proxies) == 1 && len(pool) > 1 && (serial || choice.proxy == nil && s.adaptive == nil && s.fallback == nil && !s.isBackup(ctx) && metadata.SmartAttempt > 0)
+		// A cache entry may already contain ranked alternatives. Only the
+		// discovery of missing candidates is lazy, never the head-start timer.
+		single := len(proxies) == 1
+		autoReserve := ordinary && choice.proxy == nil && (serial || single && metadata.SmartAttempt > 0)
+		hedge := business && len(pool) > 1 && (autoReserve || single && serial)
 		if hedge {
 			first := proxies[0]
-			deadline, _ := ctx.Deadline()
-			wait := s.hedgeDelay(metadata, first)
-			if half := time.Until(deadline) / 2; wait > half {
-				wait = half
+			if single {
+				stages = append(stages[:1], smartTCPDialStage{reserve: func() []C.Proxy {
+					return s.cachedAlternates(ctx, metadata, members, pool, first, &choice)
+				}})
 			}
-			stages = stages[:1]
-			stages[0].wait = wait
-			stages = append(stages, smartTCPDialStage{reserve: func() []C.Proxy { return s.cachedAlternates(ctx, metadata, members, pool, first, &choice) }})
+			s.timeCachedStages(ctx, metadata, proxies, stages)
 		}
 		if mediaWait > 0 && len(stages) > 1 && stages[0].end == 1 {
 			if stages[0].wait < mediaWait {
@@ -688,8 +690,8 @@ func (s *Smart) groupDialFailed(proxies []C.Proxy, err error, check func()) {
 	}
 }
 
-// smartDialBatchBounds returns the dial batch of one iteration, a pinned target is
-// dialed one node at a time so it cannot end up on a second exit.
+// Pinned lists have one candidate per stage. The TCP scheduler decides
+// when a stalled stage can overlap its successor.
 func smartDialBatchBounds(total, iteration int, pinned bool) (begin, end int) {
 	if total <= 0 {
 		return 0, 0
@@ -858,6 +860,7 @@ func (s *Smart) wrapTCPConn(c C.Conn, proxy C.Proxy, metadata *C.Metadata, conne
 	})
 
 	if delivery != nil {
+		delivery.TCPDialMS = connectTime
 		delivery.stream = streamScope(metadata)
 		delivery.hop = smartHop(proxy)
 		delivery.business = businessScope(metadata)

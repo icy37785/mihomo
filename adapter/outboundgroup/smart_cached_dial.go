@@ -16,6 +16,7 @@ type smartDialHealth struct {
 	mu          sync.Mutex
 	progressive bool
 	pending     map[deliveryKey]int
+	targets     *lru.LruCache[deliveryKey, targetFailures]
 	delivery    *lru.LruCache[deliveryKey, deliveryState]
 	members     []C.Proxy
 	pruned      time.Time
@@ -281,6 +282,11 @@ func (s *Smart) distinctAlternates(ctx context.Context, m *C.Metadata, members, 
 		if choice.audit != nil {
 			choice.audit["rescued"] = len(other) + len(shared)
 		}
+	}
+	if s.adaptive == nil {
+		scope := businessScope(m)
+		s.preferAlternates(scope, ids, other)
+		s.preferAlternates(scope, ids, shared)
 	}
 	candidates := s.orderBusinessTCP(ctx, members, append(other, shared...))
 	if len(candidates) > 2 {

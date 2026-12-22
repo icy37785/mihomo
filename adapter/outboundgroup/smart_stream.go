@@ -33,18 +33,51 @@ type streamKey struct {
 
 func (s *Smart) streams() *lru.LruCache[streamKey, streamStatus] {
 	s.streamOnce.Do(func() {
-		s.streamCache = lru.New(lru.WithSize[streamKey, streamStatus](2048), lru.WithAge[streamKey, streamStatus](int64(streamMemory/time.Second)))
+		s.streamCache = lru.New(lru.WithSize[streamKey, streamStatus](2048), lru.WithAge[streamKey, streamStatus](int64(streamHintAge/time.Second)))
+		s.restoreMedia(time.Now())
 	})
 	return s.streamCache
 }
 
 type streamSample struct {
-	firstUpload                  time.Time
-	slow, fast                   int
+	firstUpload, waitingSince    time.Time
+	waitBytes                    int64
+	waiting                      bool
+	slow, fast, low, limited     int
+	constrained                  bool
 	penalized, announced, silent bool
 }
 
-func (q *streamSample) observe(udp bool, now time.Time, up, down int64, rate float64, idle bool) string {
+// Traffic counters cannot distinguish a request from a keepalive. Report
+// a gap once per episode, without changing the route or closing the flow.
+func (q *streamSample) gap(now time.Time, upDelta, downDelta int64) string {
+	if downDelta > 0 {
+		q.waitingSince, q.waitBytes = time.Time{}, 0
+		if q.waiting {
+			q.waiting = false
+			return "media_resumed"
+		}
+	} else if !q.waiting {
+		q.waitBytes += upDelta
+		if q.waitBytes >= 1200 && q.waitingSince.IsZero() {
+			q.waitingSince = now
+		}
+		if !q.waitingSince.IsZero() && now.Sub(q.waitingSince) >= 5*time.Second {
+			q.waiting = true
+			return "media_wait"
+		}
+	}
+	return ""
+}
+
+func consecutiveWindows(previous int, matches bool) int {
+	if matches {
+		return previous + 1
+	}
+	return 0
+}
+
+func (q *streamSample) observe(udp bool, now time.Time, up, down int64, rate float64, idle bool, drops int) string {
 	if q.silent {
 		return ""
 	}
@@ -58,33 +91,40 @@ func (q *streamSample) observe(udp bool, now time.Time, up, down int64, rate flo
 		}
 	}
 	if idle {
-		q.slow, q.fast = 0, 0
+		q.slow, q.fast, q.low, q.limited = 0, 0, 0, 0
 		return ""
 	}
 	if rate <= 0 {
 		return ""
 	}
-	if rate < 192*1024 {
-		q.slow++
-	} else {
-		q.slow = 0
-	}
-	if rate >= streamFastRate {
-		q.fast++
-	} else {
-		q.fast = 0
-	}
+	q.slow = consecutiveWindows(q.slow, rate < streamSlowRate)
+	q.low = consecutiveWindows(q.low, rate < streamLowRate)
+	q.limited = consecutiveWindows(q.limited, rate < streamFastRate)
+	q.fast = consecutiveWindows(q.fast, rate >= streamFastRate)
 	// Buffered playback can pause after a burst. Require a sustained drop
 	// before moving new requests away from an established fast transfer.
 	limit := 3
 	if q.announced && down >= 8<<20 {
 		limit = 8
 	}
-	if !q.penalized && q.slow >= limit && down >= 128<<10 {
+	// Count only uninterrupted, download-dominated windows. The shared
+	// quality sampler resets slowWindows on idle or a return to baseline.
+	windows := 6
+	if drops >= 4 {
+		windows = 4
+	}
+	severe := q.slow >= limit && down >= 128<<10
+	low := q.low >= windows && down >= 2<<20 && q.slow == 0
+	if !q.penalized && (severe || low) {
 		q.penalized = true
 		return "media_slow"
 	}
-	if q.fast == 2 && q.penalized {
+	if !q.penalized && !q.constrained && q.limited >= windows && down >= 2<<20 && q.low == 0 {
+		q.constrained = true
+		return "media_limited"
+	}
+	if q.fast == 2 && (q.penalized || q.constrained) {
+		q.constrained = false
 		q.penalized = false
 		q.announced = true
 		return "media_recovered"
@@ -114,7 +154,16 @@ func (o *smartDownloadObserver) observeStream(info *statistic.TrackerInfo, now t
 	if d == nil || d.stream == "" || d.mixed.Load() || o.group.ctx.Err() != nil || o.group.selected.Load() != "" || d.ConfigurationID != smartexternal.Default.Identity().ConfigurationID {
 		return
 	}
-	action := o.stream.observe(d.Network == "udp", now, up, down, rate, o.quality.start.IsZero())
+	if down >= 1<<20 && statistic.SmartTrafficObservationEnabled() {
+		if event := o.stream.gap(now, up-o.upload, down-o.download); event != "" {
+			logSmartDecision(map[string]any{"event": event, "flow_id": d.FlowID, "network": d.Network, "node": d.Node, "group": o.group.Name(), "downloaded_bytes": down, "uploaded_bytes": up})
+		}
+	}
+	action := o.stream.observe(d.Network == "udp", now, up, down, rate, o.quality.start.IsZero(), o.quality.slowWindows)
+	if d.Network == "tcp" && o.download == 0 && down > 0 && lateMediaReply(d.first.Load()-1, down) {
+		action = "media_slow"
+		o.stream.penalized = true
+	}
 	if action == "" {
 		return
 	}
@@ -128,6 +177,9 @@ func (o *smartDownloadObserver) observeStream(info *statistic.TrackerInfo, now t
 	})
 	if !accepted {
 		return
+	}
+	if action == "media_limited" || action == "media_slow" || action == "media_udp_silent" {
+		s.saveMedia(key, d.started, now, 0)
 	}
 	if (action == "media_udp_silent" || action == "media_slow") && len(d.winner) > 0 {
 		invalidated = s.store.InvalidateUnwrapResult(s.Name(), s.configName, d.cacheKey, d.winner)
@@ -164,6 +216,41 @@ func (s *Smart) streamCandidates(m *C.Metadata, all, pool []C.Proxy, now time.Ti
 	return kept
 }
 
+// Borrow a recent completed UDP transfer only for ordering a TCP trial.
+// Dial deadlines, rewards and failure history remain transport-specific.
+func (s *Smart) streamRank(key streamKey, now time.Time) (score float64, borrowed bool) {
+	v, _ := s.streams().Get(key)
+	score = v.score(now)
+	if score == 0 && v.hint.At > 0 {
+		age := now.Sub(time.UnixMilli(v.hint.At))
+		if age >= 0 && age < streamHintAge {
+			if v.hint.Rate == 0 {
+				return -.1 * (1 - float64(age)/float64(streamHintAge)), false
+			}
+			return .4 * (1 - float64(age)/float64(streamHintAge)), false
+		}
+	}
+	if score != 0 || key.network != C.TCP || now.Sub(v.lastSlow) < 15*time.Minute {
+		return
+	}
+	for _, p := range v.recent {
+		if now.Sub(p.at) < streamMemory {
+			return
+		}
+	}
+	key.network = C.UDP
+	u, ok := s.streams().Get(key)
+	if !ok || u.score(now) <= 1 {
+		return
+	}
+	for _, p := range u.recent {
+		if !p.short && p.bytes >= 8<<20 && p.rate >= streamFastRate && p.at.After(u.lastIssue) && p.at.After(u.lastSlow) && now.Sub(p.at) < 10*time.Minute {
+			return .5, true
+		}
+	}
+	return
+}
+
 // A measured video path can replace an unproven winner within its priority
 // tier. Keep the original candidates available if it stalls.
 func (s *Smart) preferStream(m *C.Metadata, pool, selected []C.Proxy, pinned bool) ([]C.Proxy, bool) {
@@ -178,8 +265,8 @@ func (s *Smart) preferStreamAudited(m *C.Metadata, pool, selected []C.Proxy, pin
 	all := s.GetProxies(false)
 	ids := s.routes(all).ids
 	score := func(p C.Proxy) float64 {
-		v, _ := s.streams().Get(streamKey{scope, ids[p.Name()], m.NetWork})
-		return v.score(now)
+		value, _ := s.streamRank(streamKey{scope, ids[p.Name()], m.NetWork}, now)
+		return value
 	}
 	native := score(selected[0])
 	best := native

@@ -16,17 +16,19 @@ import (
 const deliveryInterval = 2 * time.Minute
 
 type deliveryBucket struct {
-	epoch                    int64
-	samples, replies         int
-	loss, latency, selection float64
+	epoch            int64
+	samples, replies int
+	loss, cost       float64
+	slow             int
 }
 type serviceHistory struct {
 	issue   time.Time
 	buckets [6]deliveryBucket
 }
 type deliveryEstimate struct {
-	samples, replies               int
-	loss, risk, latency, selection float64
+	samples, replies int
+	loss, risk, cost float64
+	slowRate         float64
 }
 
 func (r *serviceHistory) observe(d *smartDelivery, now time.Time) {
@@ -58,8 +60,13 @@ func (r *serviceHistory) observe(d *smartDelivery, now time.Time) {
 	b.loss += cost
 	if d.Outcome == "response" && d.FirstResponseMS != nil {
 		b.replies++
-		b.selection += math.Min(float64(d.SelectionMS), 3000)
-		b.latency += math.Min(float64(*d.FirstResponseMS), 3000)
+		// SelectionMS includes the head start granted to a different
+		// route. Only charge this endpoint for its own dial and first read.
+		elapsed := math.Min(float64(d.TCPDialMS), 3000) + math.Min(float64(*d.FirstResponseMS), 3000)
+		b.cost += elapsed
+		if elapsed >= 1000 {
+			b.slow++
+		}
 	}
 }
 
@@ -77,16 +84,16 @@ func (r *serviceHistory) estimate(now time.Time) (e deliveryEstimate) {
 		e.loss += b.loss
 		e.risk += weight * b.loss
 		total += weight * float64(b.samples)
-		e.selection += weight * b.selection
-		e.latency += weight * b.latency
+		e.cost += weight * b.cost
+		e.slowRate += weight * float64(b.slow)
 		replies += weight * float64(b.replies)
 	}
 	if total > 0 {
 		e.risk /= total
 	}
 	if replies > 0 {
-		e.selection /= replies
-		e.latency /= replies
+		e.cost /= replies
+		e.slowRate /= replies
 	}
 	return
 }
@@ -100,7 +107,7 @@ func (a deliveryEstimate) prefers(b deliveryEstimate) bool {
 	if a.loss >= 3 && a.risk >= .02 && b.risk < a.risk/2 && (a.risk >= .04 || b.samples >= 64) {
 		return true
 	}
-	return a.replies >= 12 && b.replies >= 12 && a.latency >= 500 && b.latency*2 < a.latency && b.risk < .02 && b.risk <= a.risk
+	return a.replies >= 12 && b.replies >= 12 && a.cost >= 500 && b.cost*2 < a.cost && b.risk < .02 && b.risk <= a.risk
 }
 
 type deliveryPlan struct {
@@ -184,7 +191,7 @@ func (s *Smart) planDelivery(ctx context.Context, m *C.Metadata, members, pool [
 		if eligible[name] == nil || s.sharedFailedHop(ctx, p) || h.delayed(members, p, now) {
 			continue
 		}
-		if plan.preferred == nil || score.risk < best.risk || score.risk == best.risk && score.replies >= 12 && score.latency < best.latency {
+		if plan.preferred == nil || score.risk < best.risk || score.risk == best.risk && score.replies >= 12 && score.cost < best.cost {
 			plan.preferred, best = p, score
 		}
 	}
@@ -314,6 +321,18 @@ func (h *smartDialHealth) removePending(k deliveryKey) {
 	}
 }
 
+// A lightly loaded peer can still be a poor substitute. Require enough
+// replies to distinguish repeated stalls from an isolated slow response.
+func (e deliveryEstimate) canOffloadFrom(primary deliveryEstimate) bool {
+	if e.replies < 3 || e.risk >= .02 || e.cost >= 500 {
+		return false
+	}
+	if e.replies >= 12 && e.slowRate >= .10 && e.slowRate > primary.slowRate {
+		return false
+	}
+	return primary.replies < 12 || e.cost <= math.Max(250, 2*primary.cost)
+}
+
 func (s *Smart) reserveDelivery(ctx context.Context, m *C.Metadata, members, pool []C.Proxy, first C.Proxy) (*pendingDelivery, C.Proxy, int) {
 	h := s.businessHealth()
 	key := deliveryKey{id: routeID(first), service: businessScope(m)}
@@ -360,8 +379,11 @@ func (s *Smart) reserveDelivery(ctx context.Context, m *C.Metadata, members, poo
 	if load < pendingThreshold {
 		return ticket, nil, prior
 	}
+	primary, _ := h.delivery.Get(key)
+	baseline := primary.history.estimate(now)
 	minimum := load
 	qualified := peers[:0]
+	fastest := math.Inf(1)
 	for _, c := range peers {
 		k := c.key
 		c.load = h.pending[k]
@@ -373,23 +395,28 @@ func (s *Smart) reserveDelivery(ctx context.Context, m *C.Metadata, members, poo
 			continue
 		}
 		score := state.history.estimate(now)
-		if score.replies < 3 || score.risk >= .02 || score.latency >= 500 {
+		if !score.canOffloadFrom(baseline) {
 			continue
 		}
 		if c.load < minimum {
 			minimum = c.load
 		}
-		c.cost = score.selection + score.latency
+		c.cost = score.cost
 		qualified = append(qualified, c)
 	}
 	// Anchor the comparison to the global minimum so a sequence of
 	// marginal improvements cannot walk back up to an overloaded peer.
+	for _, c := range qualified {
+		if c.load <= minimum+1 {
+			fastest = math.Min(fastest, c.cost)
+		}
+	}
 	var best candidate
 	for _, c := range qualified {
-		if c.load > minimum+1 {
+		if c.load > minimum+1 || c.cost > fastest*1.10 {
 			continue
 		}
-		if best.proxy == nil || c.cost < best.cost || c.cost == best.cost && c.load < best.load {
+		if best.proxy == nil || c.load < best.load || c.load == best.load && c.cost < best.cost {
 			best = c
 		}
 	}
@@ -400,4 +427,36 @@ func (s *Smart) reserveDelivery(ctx context.Context, m *C.Metadata, members, poo
 		h.pending[selected]++
 	}
 	return ticket, peer, prior
+}
+
+// Only two alternates can start. Compare each slot within its priority and
+// path class, preserving the native order when the evidence is inconclusive.
+func (s *Smart) preferAlternates(scope string, ids map[string]string, list []C.Proxy) {
+	if len(list) < 2 {
+		return
+	}
+	h := s.businessHealth()
+	now := time.Now()
+	h.mu.Lock()
+	if h.delivery == nil {
+		h.mu.Unlock()
+		return
+	}
+	scores := make([]deliveryEstimate, len(list))
+	for i, p := range list {
+		if v, ok := h.delivery.Get(deliveryKey{id: ids[p.Name()], service: scope}); ok {
+			scores[i] = v.history.estimate(now)
+		}
+	}
+	h.mu.Unlock()
+	for i := 0; i < 2 && i+1 < len(list); i++ {
+		best := i
+		for j := i + 1; j < len(list); j++ {
+			if scores[best].prefers(scores[j]) && s.getPriorityFactor(list[i].Name()) == s.getPriorityFactor(list[j].Name()) {
+				best = j
+			}
+		}
+		list[i], list[best] = list[best], list[i]
+		scores[i], scores[best] = scores[best], scores[i]
+	}
 }

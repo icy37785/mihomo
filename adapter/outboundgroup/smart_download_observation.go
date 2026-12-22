@@ -80,7 +80,7 @@ type smartDownloadObserver struct {
 	winner                                     []string
 	mu                                         sync.Mutex
 	closed                                     bool
-	last, reportAt                             time.Time
+	last, reportAt, lastDown                   time.Time
 	upload, download, reportedUp, reportedDown int64
 	delivery                                   *smartDelivery
 	quality                                    smartDownloadQuality
@@ -159,6 +159,15 @@ func (o *smartDownloadObserver) observe(tracker statistic.Tracker, now time.Time
 	}
 	if o.delivery != nil {
 		o.delivery.sample(rate, o.quality.start.IsZero())
+		// Sampled by the tracker once per second, including a final close
+		// sample. Do not instrument the socket read hot path.
+		if down > o.download {
+			o.lastDown = now
+		}
+		if closed && !o.lastDown.IsZero() {
+			idle := now.Sub(o.lastDown).Milliseconds()
+			o.delivery.DownloadIdleMS = &idle
+		}
 	}
 	if reason == "sustained-low-throughput" && o.low {
 		reason = ""
@@ -348,7 +357,9 @@ func (c *smartDownloadConn) HandshakeFailed(m *C.Metadata, err error) {
 	switch {
 	case s.ctx.Err() != nil || d.ConfigurationID != smartexternal.Default.Identity().ConfigurationID || s.selected.Load() != "":
 		d.Outcome = "stale"
-	case errors.Is(err, context.Canceled) || errors.Is(err, net.ErrClosed):
+	// During the mandatory first write, an idle transport timeout
+	// means the tunnel never obtained a usable stream.
+	case errors.Is(err, context.Canceled) || errors.Is(err, net.ErrClosed) && !transportTimeout(err):
 		d.Outcome = "canceled"
 	case tunnel.ShouldStopRetry(err):
 		d.Outcome = "request_error"

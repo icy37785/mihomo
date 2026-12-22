@@ -262,3 +262,40 @@ func TestExternalRewardsPolicySurvivesSnapshotsAndRestart(t *testing.T) {
 		t.Fatalf("enable without publisher: %+v %v", p, err)
 	}
 }
+
+func TestExternalRewardsEvidenceAndRotationClocks(t *testing.T) {
+	at := time.Now()
+	s := NewStore()
+	snapshot := rewardFixture(s, at)
+	snapshot.AsOf = at.Add(HalfLife)
+	snapshot.Entries[0].Points /= 2
+	if err := s.Replace(snapshot, snapshot.AsOf); err != nil {
+		t.Fatal(err)
+	}
+	for _, age := range []time.Duration{HalfLife, Lifetime - time.Nanosecond, Lifetime} {
+		got := s.Status(at.Add(age)).Entries[0].EffectivePoints
+		want := snapshot.Entries[0].RawPoints * math.Exp2(-float64(age)/float64(HalfLife))
+		if age >= Lifetime {
+			want = 0
+		}
+		if math.Abs(got-want) > 1e-12 {
+			t.Fatalf("age %v: got %g want %g", age, got, want)
+		}
+	}
+	snapshot.BaseRevision, snapshot.Revision = 1, 2
+	snapshot.Entries[0].ExpiresAt = snapshot.AsOf.Add(Lifetime)
+	if err := s.Replace(snapshot, snapshot.AsOf); err == nil {
+		t.Fatal("republishing must not renew old evidence")
+	}
+	s = NewStore()
+	s.snapshot.Mode = "apply"
+	s.trials = map[string]*trialState{"group": {lastUsed: at}}
+	s.indexRoutes(at.Add(5*time.Minute - time.Nanosecond))
+	if s.trials["group"] == nil {
+		t.Fatal("rotation discarded early")
+	}
+	s.indexRoutes(at.Add(5 * time.Minute))
+	if s.trials["group"] != nil {
+		t.Fatal("rotation persisted beyond five minutes")
+	}
+}

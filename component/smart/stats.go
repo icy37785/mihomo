@@ -68,16 +68,23 @@ type StatsRecord struct {
 	CumulRetrans       uint64             `json:"cumul_retrans,omitempty"`
 }
 
+// MediaSample is the latest independent delivery verdict, scoped by CDN and network.
+type MediaSample struct {
+	At   int64 `json:"at"`
+	Rate int64 `json:"rate"`
+}
+
 type NodeState struct {
-	Name           string `json:"name"`
-	LastChecked    int64  `json:"last_checked"`
-	BlockedUntil   int64  `json:"blocked_until"`
-	ThresholdGrade int    `json:"threshold_grade,omitempty"`
-	ExitRegion     string `json:"exit_region,omitempty"`
-	ExitASN        string `json:"exit_asn,omitempty"`
-	ExitKey        string `json:"exit_key,omitempty"`
-	ExitUpdated    int64  `json:"exit_updated,omitempty"`
-	ExitFailed     int64  `json:"exit_failed,omitempty"`
+	Media          map[string]MediaSample `json:"media,omitempty"`
+	Name           string                 `json:"name"`
+	LastChecked    int64                  `json:"last_checked"`
+	BlockedUntil   int64                  `json:"blocked_until"`
+	ThresholdGrade int                    `json:"threshold_grade,omitempty"`
+	ExitRegion     string                 `json:"exit_region,omitempty"`
+	ExitASN        string                 `json:"exit_asn,omitempty"`
+	ExitKey        string                 `json:"exit_key,omitempty"`
+	ExitUpdated    int64                  `json:"exit_updated,omitempty"`
+	ExitFailed     int64                  `json:"exit_failed,omitempty"`
 }
 
 type AtomicStatsRecord struct {

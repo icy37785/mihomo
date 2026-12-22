@@ -352,3 +352,29 @@ func TestDeliveryCloseEvidence(t *testing.T) {
 		require.Empty(t, d.HealthAction)
 	}
 }
+
+func TestDeliveryIdleAtClose(t *testing.T) {
+	p := contractEchoProxy(t, "peer")
+	s := newTCPContractGroup(t, p)
+	for _, mode := range []string{"idle", "active", "silent"} {
+		info := &statistic.TrackerInfo{Metadata: fallbackMetadata(), Start: time.Now().Add(-10 * time.Minute)}
+		d := &smartDelivery{Network: "tcp", ConfigurationID: smartexternal.Default.Identity().ConfigurationID, readErr: &A.TypedValue[error]{}, writeErr: &A.TypedValue[error]{}}
+		o := smartDownloadObserver{delivery: d, group: s, proxy: p}
+		if mode != "silent" {
+			info.DownloadTotal.Add(1024)
+		}
+		o.observe(adaptiveTracker{info: info}, info.Start.Add(time.Minute), false)
+		if mode == "active" {
+			info.DownloadTotal.Add(1)
+		}
+		o.observe(adaptiveTracker{info: info}, info.Start.Add(10*time.Minute), true)
+		switch mode {
+		case "silent":
+			require.Nil(t, d.DownloadIdleMS)
+		case "active":
+			require.EqualValues(t, 0, *d.DownloadIdleMS)
+		case "idle":
+			require.EqualValues(t, 540000, *d.DownloadIdleMS)
+		}
+	}
+}

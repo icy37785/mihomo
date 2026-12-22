@@ -320,3 +320,77 @@ func (s *Smart) deliveryCandidates(m *C.Metadata, all, pool []C.Proxy, now time.
 	}
 	return ready
 }
+
+// Bound the damage a single silent destination can do to otherwise working
+// routes. Evidence expires from the first miss, even during a continuous flood.
+type targetWitness struct{ endpoint, path, request string }
+
+type targetFailures struct {
+	since, last time.Time
+	witnesses   [3]targetWitness
+}
+
+func (h *smartDialHealth) targetSilence(d *smartDelivery, m *C.Metadata, now time.Time) bool {
+	k := deliveryKey{id: deliveryTarget(m), service: d.business}
+	if d.Outcome == "no_response" {
+		d.TargetEvidence = "missing_identity"
+	}
+	if k.id == "" || d.Outcome == "no_response" && d.RequestID == "" {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.targets == nil && d.Outcome == "response" {
+		return false
+	}
+	if h.targets == nil {
+		h.targets = lru.New(lru.WithSize[deliveryKey, targetFailures](1024), lru.WithAge[deliveryKey, targetFailures](600))
+	}
+	v, ok := h.targets.Get(k)
+	if d.Outcome == "response" {
+		if ok && !d.started.Before(v.last) {
+			h.targets.Delete(k)
+		}
+		return false
+	}
+	if !ok || now.Sub(v.since) >= 10*time.Minute {
+		v = targetFailures{since: now}
+	}
+	if v.witnesses[len(v.witnesses)-1].endpoint != "" {
+		d.TargetEvidence = "confirmed"
+		return true
+	}
+	d.TargetEvidence = "insufficient_replies"
+	if h.delivery == nil {
+		return false
+	}
+	state, known := h.delivery.Get(deliveryKey{id: d.EndpointID, service: d.business})
+	if !known || state.history.estimate(now).replies < 3 {
+		return false
+	}
+	path := d.hop
+	if path == "" {
+		path = d.Node
+	}
+	for i, w := range v.witnesses {
+		switch {
+		case w.request == d.RequestID:
+			d.TargetEvidence = "repeat_request"
+			return false
+		case w.endpoint == d.EndpointID:
+			d.TargetEvidence = "repeat_endpoint"
+			return false
+		case path != "" && w.path == path:
+			d.TargetEvidence = "shared_path"
+			return false
+		}
+		if w.endpoint == "" {
+			d.TargetEvidence = [...]string{"first", "second", "confirmed"}[i]
+			v.witnesses[i] = targetWitness{d.EndpointID, path, d.RequestID}
+			v.last = now
+			h.targets.Set(k, v)
+			return i == len(v.witnesses)-1
+		}
+	}
+	return false
+}

@@ -12,33 +12,51 @@ import (
 	"github.com/metacubex/mihomo/tunnel"
 )
 
-// Count in-flight coordinators only. A burst can still start each request
-// immediately, but cannot open a whole batch of speculative connections.
+// First dials never queue. Above the burst threshold, only overlapping
+// backup dials need a slot shared by this source and business.
 type tcpRaceKey struct {
 	source   netip.Addr
 	business string
 }
 type tcpRaceLoad struct {
 	mu     sync.Mutex
-	active map[tcpRaceKey]int
+	active map[tcpRaceKey]*tcpRaceGroup
 }
 
-func (l *tcpRaceLoad) enter(m *C.Metadata) (bool, func()) {
+type tcpRaceGroup struct {
+	count int
+	slots chan struct{}
+}
+
+const busyBackupSlots = 2
+
+func (l *tcpRaceLoad) enter(m *C.Metadata) (chan struct{}, func()) {
 	if !m.SrcIP.IsValid() || m.Type == C.INNER {
-		return false, func() {}
+		return nil, func() {}
 	}
 	k := tcpRaceKey{m.SrcIP.Unmap(), businessScope(m)}
 	l.mu.Lock()
 	if l.active == nil {
-		l.active = make(map[tcpRaceKey]int)
+		l.active = make(map[tcpRaceKey]*tcpRaceGroup)
 	}
-	l.active[k]++
-	busy := l.active[k] > 8
+	g := l.active[k]
+	if g == nil {
+		g = &tcpRaceGroup{}
+		l.active[k] = g
+	}
+	g.count++
+	var slots chan struct{}
+	if g.count > 8 {
+		if g.slots == nil {
+			g.slots = make(chan struct{}, busyBackupSlots)
+		}
+		slots = g.slots
+	}
 	l.mu.Unlock()
-	return busy, func() {
+	return slots, func() {
 		l.mu.Lock()
-		l.active[k]--
-		if l.active[k] == 0 {
+		g.count--
+		if g.count == 0 {
 			delete(l.active, k)
 		}
 		l.mu.Unlock()
@@ -104,6 +122,28 @@ func (s *Smart) tcpDialStages(ctx context.Context, metadata *C.Metadata, proxies
 	return stages
 }
 
+func (s *Smart) timeCachedStages(ctx context.Context, m *C.Metadata, proxies []C.Proxy, stages []smartTCPDialStage) {
+	for i := 0; i+1 < len(stages); i++ {
+		stages[i].wait = s.cachedStageWait(ctx, m, proxies[stages[i].begin], i == 0)
+	}
+}
+
+func (s *Smart) cachedStageWait(ctx context.Context, m *C.Metadata, p C.Proxy, first bool) time.Duration {
+	var wait time.Duration
+	if first {
+		wait = s.hedgeDelay(m, p)
+	} else {
+		wait = s.dialTimeout(m, p, 200*time.Millisecond)
+		if wait < 75*time.Millisecond {
+			wait = 75 * time.Millisecond
+		}
+	}
+	if deadline, ok := ctx.Deadline(); ok && wait > time.Until(deadline)/2 {
+		wait = time.Until(deadline) / 2
+	}
+	return wait
+}
+
 var errSmartRouteChanged = errors.New("smart route changed during dial")
 
 func (s *Smart) raceTCPDial(ctx context.Context, metadata *C.Metadata, members, pool, proxies []C.Proxy, stages []smartTCPDialStage, stagger bool, choice *smartExternalChoice) (outcome smartTCPDialOutcome) {
@@ -130,7 +170,8 @@ func (s *Smart) raceTCPDial(ctx context.Context, metadata *C.Metadata, members, 
 		outcome.err = C.ErrNotSupport
 		return
 	}
-	busy, leave := s.races.enter(metadata)
+	slots, leave := s.races.enter(metadata)
+	busy := slots != nil
 	defer leave()
 	if busy && choice.audit != nil {
 		choice.audit["limited_race"] = 1
@@ -192,13 +233,7 @@ func (s *Smart) raceTCPDial(ctx context.Context, metadata *C.Metadata, members, 
 			if len(more) > 1 && next == len(stages) {
 				stages = append(stages, smartTCPDialStage{begin: stage.begin + 1, end: stage.end})
 				stage.end = stage.begin + 1
-				stage.wait = s.dialTimeout(metadata, more[0], 200*time.Millisecond)
-				if stage.wait < 75*time.Millisecond {
-					stage.wait = 75 * time.Millisecond
-				}
-				if deadline, ok := ctx.Deadline(); ok && stage.wait > time.Until(deadline)/2 {
-					stage.wait = time.Until(deadline) / 2
-				}
+				stage.wait = s.cachedStageWait(ctx, metadata, more[0], false)
 			}
 		}
 		if busy && stage.end-stage.begin > 1 {
@@ -244,8 +279,8 @@ func (s *Smart) raceTCPDial(ctx context.Context, metadata *C.Metadata, members, 
 				if pending >= 2 {
 					return
 				}
-				if stage.wait < 750*time.Millisecond {
-					stage.wait = 750 * time.Millisecond
+				if stage.wait <= 0 {
+					stage.wait = s.hedgeDelay(metadata, proxies[stage.begin])
 				}
 				if end, ok := ctx.Deadline(); ok && stage.wait > time.Until(end)/2 {
 					stage.wait = time.Until(end) / 2
@@ -253,6 +288,32 @@ func (s *Smart) raceTCPDial(ctx context.Context, metadata *C.Metadata, members, 
 			}
 			timer = time.NewTimer(stage.wait)
 			tick = timer.C
+		}
+	}
+	var acquire chan struct{}
+	var queued time.Time
+	finishQueue := func() {
+		if acquire != nil && choice.audit != nil {
+			choice.audit["backup_queue_ms"] += int(time.Since(queued).Milliseconds())
+		}
+		acquire = nil
+	}
+	defer finishQueue()
+	held := false
+	release := func() {
+		if held {
+			<-slots
+			held = false
+		}
+	}
+	defer release()
+	// Queue inside the result select so a primary completion or cancellation
+	// can always make progress even when all speculative slots are occupied.
+	requestBackup := func() {
+		if busy && pending == 1 {
+			acquire, queued = slots, time.Now()
+		} else {
+			launch()
 		}
 	}
 	for pending != 0 || next < len(stages) {
@@ -272,7 +333,7 @@ func (s *Smart) raceTCPDial(ctx context.Context, metadata *C.Metadata, members, 
 			// A singleton can have several sequential retries of the same
 			// path. Those stages do not represent fresh candidates.
 			// A full race under load also has no free slot for queued paths.
-			saturated := busy && pending >= 2
+			saturated := busy && (pending >= 2 || acquire != nil)
 			if (saturated || next == len(stages) || len(proxies) == 1) && s.reserveFreshRetry(ctx, metadata, members, pool, outcome.attempted) {
 				cancel(errSmartRetryBudget)
 				outcome.err = errors.Join(errSmartRetryBudget, errors.Join(outcome.failures...))
@@ -284,11 +345,21 @@ func (s *Smart) raceTCPDial(ctx context.Context, metadata *C.Metadata, members, 
 				choice.audit["revived"] = 1
 			}
 			stages = append(stages, smartTCPDialStage{reserve: refresh})
-			launch()
+			requestBackup()
 		case <-tick:
+			tick = nil
+			requestBackup()
+		case acquire <- struct{}{}:
+			held = true
+			finishQueue()
 			launch()
+			if pending < 2 {
+				release()
+			}
 		case result := <-results:
 			pending--
+			finishQueue()
+			release()
 			if firstPending != nil && firstPending.Name() == result.proxy.Name() {
 				firstPending = nil
 			}
@@ -319,7 +390,7 @@ func (s *Smart) raceTCPDial(ctx context.Context, metadata *C.Metadata, members, 
 			}
 			outcome.failures = append(outcome.failures, result.err)
 			if busy && pending == 1 && tick == nil && stagger && next < len(stages) {
-				launch()
+				requestBackup()
 			}
 		}
 	}

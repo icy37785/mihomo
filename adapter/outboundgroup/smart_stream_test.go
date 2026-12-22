@@ -88,12 +88,12 @@ func TestSmartVideoWindows(t *testing.T) {
 	var q streamSample
 	now := time.Now()
 	for i := 0; i < 3; i++ {
-		require.Empty(t, q.observe(false, now, 1, 1<<20, 64000, false))
-		require.Empty(t, q.observe(false, now, 1, 1<<20, 0, true))
+		require.Empty(t, q.observe(false, now, 1, 1<<20, 64000, false, 0))
+		require.Empty(t, q.observe(false, now, 1, 1<<20, 0, true, 0))
 	}
-	require.Empty(t, q.observe(false, now, 1, 1<<20, 64000, false))
-	require.Empty(t, q.observe(false, now, 1, 1<<20, 64000, false))
-	require.Equal(t, "media_slow", q.observe(false, now, 1, 1<<20, 64000, false))
+	require.Empty(t, q.observe(false, now, 1, 1<<20, 64000, false, 0))
+	require.Empty(t, q.observe(false, now, 1, 1<<20, 64000, false, 0))
+	require.Equal(t, "media_slow", q.observe(false, now, 1, 1<<20, 64000, false, 0))
 	a, b := contractEchoProxy(t, "a"), contractEchoProxy(t, "b")
 	all := []C.Proxy{a, b}
 	s := newTCPContractGroup(t, all...)
@@ -102,7 +102,7 @@ func TestSmartVideoWindows(t *testing.T) {
 	info := &statistic.TrackerInfo{Metadata: m, Start: now}
 	o := smartDownloadObserver{delivery: &smartDelivery{Network: "tcp", stream: streamScope(m), EndpointID: "b", ConfigurationID: smartexternal.Default.Identity().ConfigurationID}, group: s, proxy: b}
 	for i := 1; i <= 6; i++ {
-		info.DownloadTotal.Store(int64(i) << 19)
+		info.DownloadTotal.Store(int64(i) << 20)
 		o.observe(adaptiveTracker{info: info}, now.Add(time.Duration(i)*time.Second), false)
 	}
 	s.store.StoreUnwrapResult(s.Name(), s.configName, s.unwrapKey(m), all[:1])

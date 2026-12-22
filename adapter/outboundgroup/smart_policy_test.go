@@ -71,10 +71,10 @@ func TestDeliveryVideoTransientDip(t *testing.T) {
 	var q streamSample
 	now := time.Now()
 	for i := 0; i < 2; i++ {
-		q.observe(true, now, 10000, 58<<20, 2<<20, false)
+		q.observe(true, now, 10000, 58<<20, 2<<20, false, 0)
 	}
 	for i := 0; i < 3; i++ {
-		require.NotEqual(t, "media_slow", q.observe(true, now, 10000, 59<<20, 100<<10, false))
+		require.NotEqual(t, "media_slow", q.observe(true, now, 10000, 59<<20, 100<<10, false, 0))
 	}
 }
 
@@ -123,17 +123,17 @@ func TestDeliveryRaceLoad(t *testing.T) {
 	var releases []func()
 	for i := 0; i < 10; i++ {
 		busy, leave := load.enter(m)
-		require.Equal(t, i >= 8, busy)
+		require.Equal(t, i >= 8, busy != nil)
 		releases = append(releases, leave)
 	}
 	m.SmartBusiness = "b"
 	busy, leave := load.enter(m)
-	require.False(t, busy)
+	require.Nil(t, busy)
 	leave()
 	m.SmartBusiness = "a"
 	m.SrcIP = netip.MustParseAddr("192.0.2.2")
 	busy, leave = load.enter(m)
-	require.False(t, busy)
+	require.Nil(t, busy)
 	leave()
 	for _, leave := range releases {
 		leave()
@@ -179,7 +179,7 @@ func TestDeliveryBusyRaceCancellation(t *testing.T) {
 		cancel()
 		require.Len(t, out.attempted, 2)
 		require.Equal(t, 1, choice.audit["limited_race"])
-		require.Equal(t, 8, s.races.active[tcpRaceKey{m.SrcIP, businessScope(m)}])
+		require.Equal(t, 8, s.races.active[tcpRaceKey{m.SrcIP, businessScope(m)}].count)
 	}
 }
 
@@ -316,11 +316,11 @@ func TestDeliverySpreadCost(t *testing.T) {
 	m.SmartBusiness = "web"
 	h := s.businessHealth()
 	for _, sample := range []struct {
-		id               string
-		selection, reply int64
+		id          string
+		dial, reply int64
 	}{{"b", 200, 66}, {"c", 30, 79}} {
 		for i := 0; i < 4; i++ {
-			h.deliveryResult(&smartDelivery{EndpointID: sample.id, business: "web", Network: "tcp", Outcome: "response", SelectionMS: sample.selection, FirstResponseMS: &sample.reply, started: time.Now()}, time.Now())
+			h.deliveryResult(&smartDelivery{EndpointID: sample.id, business: "web", Network: "tcp", Outcome: "response", TCPDialMS: sample.dial, FirstResponseMS: &sample.reply, started: time.Now()}, time.Now())
 		}
 	}
 	for i := 0; i < pendingThreshold; i++ {
@@ -353,4 +353,134 @@ func TestDeliveryTerminationObservation(t *testing.T) {
 	require.Equal(t, silent.TargetTag, observe("unobserved").TargetTag)
 	m.DstPort = 80
 	require.NotEqual(t, silent.TargetTag, observe("transport_error").TargetTag)
+}
+
+func TestDeliveryBusyHeadStart(t *testing.T) {
+	a := tcpContractExit("slow", func(ctx context.Context, _ *C.Metadata) (C.Conn, error) { <-ctx.Done(); return nil, ctx.Err() })
+	b := contractEchoProxy(t, "peer")
+	s := newTCPContractGroup(t, a, b)
+	m := fallbackMetadata()
+	m.SrcIP = netip.MustParseAddr("192.0.2.7")
+	for i := 0; i < 8; i++ {
+		_, leave := s.races.enter(m)
+		defer leave()
+		s.noteConnect(a, 50)
+	}
+	all := s.GetProxies(false)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	choice := smartExternalChoice{audit: map[string]int{}}
+	start := time.Now()
+	out := s.raceTCPDial(ctx, m, all, all, all, []smartTCPDialStage{{end: 1, wait: s.hedgeDelay(m, a)}, {begin: 1, end: 2}}, true, &choice)
+	require.NoError(t, out.err)
+	defer out.conn.Close()
+	require.Equal(t, "peer", out.proxy.Name())
+	require.Less(t, time.Since(start), 500*time.Millisecond)
+}
+
+func TestDeliverySpreadPeers(t *testing.T) {
+	all := []C.Proxy{contractEchoProxy(t, "primary"), contractEchoProxy(t, "fast"), contractEchoProxy(t, "peer")}
+	s := newTCPContractGroup(t, all...)
+	m := fallbackMetadata()
+	m.SmartBusiness = "web"
+	for i, p := range all {
+		ms := int64(190 + i*5)
+		for j := 0; j < 16; j++ {
+			s.businessHealth().deliveryResult(&smartDelivery{Network: "tcp", EndpointID: routeID(p), business: "web", Outcome: "response", FirstResponseMS: &ms, started: time.Now()}, time.Now())
+		}
+	}
+	for i := 0; i < pendingThreshold; i++ {
+		ticket, _, _ := s.reserveDelivery(t.Context(), m, all, all, all[0])
+		defer ticket.release()
+	}
+	for _, want := range []string{"fast", "peer"} {
+		ticket, p, _ := s.reserveDelivery(t.Context(), m, all, all, all[0])
+		defer ticket.release()
+		require.NotNil(t, p)
+		require.Equal(t, want, p.Name())
+	}
+}
+
+func TestDeliveryBusyBudget(t *testing.T) {
+	for _, mode := range []string{"primary", "canceled", "released", "failed"} {
+		t.Run(mode, func(t *testing.T) {
+			started := make(chan struct{})
+			ready := make(chan struct{})
+			backup := make(chan struct{}, 1)
+			a := tcpContractExit("first", func(ctx context.Context, _ *C.Metadata) (C.Conn, error) {
+				close(started)
+				select {
+				case <-ready:
+					if mode == "failed" {
+						return nil, net.ErrClosed
+					}
+					return tcpContractConn("first"), nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			})
+			b := tcpContractExit("backup", func(context.Context, *C.Metadata) (C.Conn, error) {
+				backup <- struct{}{}
+				return tcpContractConn("backup"), nil
+			})
+			s := newTCPContractGroup(t, a, b)
+			m := fallbackMetadata()
+			m.SrcIP = netip.MustParseAddr("192.0.2.7")
+			var slots chan struct{}
+			for i := 0; i < 9; i++ {
+				ch, leave := s.races.enter(m)
+				defer leave()
+				slots = ch
+			}
+			require.Equal(t, busyBackupSlots, cap(slots))
+			for i := 0; i < cap(slots); i++ {
+				slots <- struct{}{}
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			all := s.GetProxies(false)
+			choice := smartExternalChoice{audit: map[string]int{}}
+			done := make(chan smartTCPDialOutcome, 1)
+			go func() {
+				done <- s.raceTCPDial(ctx, m, all, all, all, []smartTCPDialStage{{end: 1, wait: time.Millisecond}, {begin: 1, end: 2}}, true, &choice)
+			}()
+			select {
+			case <-started:
+			case <-ctx.Done():
+				t.Fatal("primary blocked by backup budget")
+			}
+			select {
+			case <-backup:
+				t.Fatal("budget exceeded")
+			case <-time.After(30 * time.Millisecond):
+			}
+			want := cap(slots)
+			switch mode {
+			case "canceled":
+				cancel()
+			case "released":
+				<-slots
+				want--
+			default:
+				close(ready)
+			}
+			out := <-done
+			require.Len(t, slots, want)
+			if mode == "canceled" {
+				require.ErrorIs(t, out.err, context.Canceled)
+				return
+			}
+			require.NoError(t, out.err)
+			defer out.conn.Close()
+			if mode == "primary" {
+				require.Equal(t, "first", out.proxy.Name())
+				require.Empty(t, backup)
+				return
+			}
+			require.Equal(t, "backup", out.proxy.Name())
+			if mode == "released" {
+				require.Positive(t, choice.audit["backup_queue_ms"])
+			}
+		})
+	}
 }

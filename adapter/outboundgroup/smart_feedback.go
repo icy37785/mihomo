@@ -38,6 +38,7 @@ func smartRequestPurpose(m *C.Metadata) string {
 // 仅保留已交付连接的归因信息，不持有快照、候选集合或在途请求。
 type smartDelivery struct {
 	TargetTag          string `json:"target_tag,omitempty"`
+	DownloadIdleMS     *int64 `json:"download_idle_ms,omitempty"`
 	UnansweredMS       *int64 `json:"unanswered_ms,omitempty"`
 	FeedbackDelayMS    int64  `json:"feedback_delay_ms,omitempty"`
 	FirstRelayEnd      string `json:"first_relay_end,omitempty"`
@@ -53,6 +54,7 @@ type smartDelivery struct {
 	RequestID          string `json:"request_id,omitempty"`
 	Attempt            int    `json:"attempt,omitempty"`
 	HealthAction       string `json:"health_action,omitempty"`
+	TargetEvidence     string `json:"target_evidence,omitempty"`
 	CacheInvalidated   bool   `json:"cache_invalidated,omitempty"`
 	ErrorClass         string `json:"error_class,omitempty"`
 
@@ -73,6 +75,7 @@ type smartDelivery struct {
 	FirstResponseMS   *int64  `json:"first_response_ms,omitempty"`
 	ShortRate         float64 `json:"short_transfer_bytes_per_second,omitempty"`
 	SustainedRate     float64 `json:"sustained_bytes_per_second,omitempty"`
+	TCPDialMS         int64   `json:"tcp_dial_ms,omitempty"`
 	SelectionMS       int64   `json:"selection_elapsed_ms"`
 	chain             C.Chain
 	written           atomic.TypedValue[time.Time]
@@ -231,8 +234,22 @@ func (d *smartDelivery) report(s *Smart, m *C.Metadata) {
 	if !d.started.IsZero() && (d.Outcome == "transport_error" || d.Outcome == "handshake_error" || d.Outcome == "no_response") {
 		d.FeedbackDelayMS = now.Sub(d.started).Milliseconds()
 	}
+	d.applyFeedback(s, m, now)
+	if statistic.SmartTrafficObservationEnabled() {
+		d.observeTermination(m, now)
+		logSmartDecision(d)
+	}
+}
+
+func (d *smartDelivery) applyFeedback(s *Smart, m *C.Metadata, now time.Time) {
+	tcp := d.Network == "tcp" && d.business != "" && d.EndpointID != ""
+	if tcp && !d.mixed.Load() && (d.Outcome == "response" || d.Outcome == "no_response") && s.businessHealth().targetSilence(d, m, now) {
+		d.HealthAction = "target_silence"
+		d.SampleLimited = true
+		return
+	}
 	invalidate := s.streamResult(d, now)
-	if d.Network == "tcp" && d.business != "" && d.EndpointID != "" {
+	if tcp {
 		d.HealthAction = s.businessHealth().deliveryResult(d, now)
 		invalidate = invalidate || d.Outcome == "transport_error" || d.Outcome == "handshake_error" ||
 			d.HealthAction == "silent_burst_avoid" || d.HealthAction == "silent_avoid" || d.HealthAction == "interrupted_avoid" || downloadAvoided(d.HealthAction)
@@ -259,14 +276,9 @@ func (d *smartDelivery) report(s *Smart, m *C.Metadata) {
 	if !d.SampleLimited {
 		s.feedback.record(d)
 	}
-	if statistic.SmartTrafficObservationEnabled() {
-		d.observeTermination(m, now)
-		logSmartDecision(d)
-	}
 }
 
-// Correlate anomalous closures within this process only. Keep target
-// identity out of the selection state and never log the address itself.
+// Use the same process-local destination identity for diagnostics and attribution.
 var targetSeed = maphash.MakeSeed()
 
 func (d *smartDelivery) observeTermination(m *C.Metadata, now time.Time) {
@@ -282,13 +294,18 @@ func (d *smartDelivery) observeTermination(m *C.Metadata, now time.Time) {
 		ms := now.Sub(written).Milliseconds()
 		d.UnansweredMS = &ms
 	}
+	d.TargetTag = deliveryTarget(m)
+}
+
+func deliveryTarget(m *C.Metadata) string {
 	if m == nil {
-		return
+		return ""
 	}
 	host, _, _ := smartexternal.TrafficScope(m)
-	if host != "" {
-		d.TargetTag = strconv.FormatUint(maphash.String(targetSeed, net.JoinHostPort(host, strconv.Itoa(int(m.DstPort)))), 16)
+	if host == "" {
+		return ""
 	}
+	return strconv.FormatUint(maphash.String(targetSeed, net.JoinHostPort(host, strconv.Itoa(int(m.DstPort)))), 16)
 }
 
 func logSmartDecision(event any) {
@@ -474,9 +491,15 @@ func (f *smartFeedback) summary() map[string]smartFeedbackBucket {
 	return out
 }
 
+// Some transports wrap net.ErrClosed even for a real idle timeout.
+func transportTimeout(err error) bool {
+	var timeout interface{ Timeout() bool }
+	return errors.As(err, &timeout) && timeout.Timeout()
+}
+
 func deliveryErrorClass(err error) string {
 	switch {
-	case isSmartDeadline(err):
+	case isSmartDeadline(err) || transportTimeout(err):
 		return "timeout"
 	case errors.Is(err, io.ErrUnexpectedEOF):
 		return "unexpected_eof"
