@@ -25,7 +25,7 @@ import (
 )
 
 func smartRequestPurpose(m *C.Metadata) string {
-	if smartMediaScope(m) != "" {
+	if streamScope(m) != "" {
 		return "media"
 	}
 	host := m.ObservationHost
@@ -45,6 +45,7 @@ type smartDelivery struct {
 	Uploaded           int64  `json:"uploaded_bytes,omitempty"`
 	Downloaded         int64  `json:"downloaded_bytes,omitempty"`
 	LifetimeMS         int64  `json:"lifetime_ms,omitempty"`
+	lateObserved       bool
 	pending            *pendingDelivery
 	confirmUDP         func(time.Time)
 	udpDialMS          int64
@@ -241,6 +242,12 @@ func (d *smartDelivery) report(s *Smart, m *C.Metadata) {
 	}
 }
 
+func (d *smartDelivery) invalidateWinner(s *Smart) {
+	if !d.CacheInvalidated && len(d.winner) > 0 && s.selected.Load() == "" && s.ctx.Err() == nil {
+		d.CacheInvalidated = s.store.InvalidateUnwrapResult(s.Name(), s.configName, d.cacheKey, d.winner)
+	}
+}
+
 func (d *smartDelivery) applyFeedback(s *Smart, m *C.Metadata, now time.Time) {
 	tcp := d.Network == "tcp" && d.business != "" && d.EndpointID != ""
 	if tcp && !d.mixed.Load() && (d.Outcome == "response" || d.Outcome == "no_response") && s.businessHealth().targetSilence(d, m, now) {
@@ -250,12 +257,15 @@ func (d *smartDelivery) applyFeedback(s *Smart, m *C.Metadata, now time.Time) {
 	}
 	invalidate := s.streamResult(d, now)
 	if tcp {
-		d.HealthAction = s.businessHealth().deliveryResult(d, now)
+		action := s.businessHealth().deliveryResult(d, now)
+		if action != "" {
+			d.HealthAction = action
+		}
 		invalidate = invalidate || d.Outcome == "transport_error" || d.Outcome == "handshake_error" ||
-			d.HealthAction == "silent_burst_avoid" || d.HealthAction == "silent_avoid" || d.HealthAction == "interrupted_avoid" || downloadAvoided(d.HealthAction)
+			action == "late_avoid" || action == "silent_burst_avoid" || action == "silent_avoid" || action == "interrupted_avoid" || downloadAvoided(action)
 	}
-	if invalidate && len(d.winner) > 0 && s.selected.Load() == "" && s.ctx.Err() == nil {
-		d.CacheInvalidated = s.store.InvalidateUnwrapResult(s.Name(), s.configName, d.cacheKey, d.winner)
+	if invalidate {
+		d.invalidateWinner(s)
 	}
 	if s.adaptive != nil && d.evaluable() && !d.establishedTransfer() {
 		if d.Network == "tcp" && d.EndpointID != "" && (d.Outcome == "response" || d.Outcome == "transport_error" || d.Outcome == "no_response" || d.Outcome == "handshake_error") {

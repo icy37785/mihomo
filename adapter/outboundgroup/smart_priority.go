@@ -10,11 +10,22 @@ import (
 	"github.com/metacubex/mihomo/tunnel/statistic"
 )
 
+type cacheReason string
+
+const (
+	cacheMiss       cacheReason = "cache_miss"
+	cacheExpired    cacheReason = "cache_expired"
+	cacheChanged    cacheReason = "cache_changed"
+	cacheTargetSkip cacheReason = "cache_target_skip"
+	cacheExitSkip   cacheReason = "cache_exit_skip"
+)
+
 type smartPrioritySelection struct {
-	media    *streamAudit
-	entry    smart.UnwrapMap
-	reselect bool
-	eligible map[string]C.Proxy
+	cacheReason cacheReason
+	media       *streamAudit
+	entry       smart.UnwrapMap
+	reselect    bool
+	eligible    map[string]C.Proxy
 }
 
 func (s *Smart) eligibleMembers(metadata *C.Metadata, members []C.Proxy, udp bool) map[string]C.Proxy {

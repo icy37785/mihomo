@@ -227,6 +227,9 @@ func (s *Smart) listenPrimary(ctx context.Context, metadata *C.Metadata) (pc C.P
 	}
 
 	choice := s.externalChoice(ctx, metadata, pool, proxies, pinned && !keepPin, true)
+	if choice.flowID != "" && statistic.SmartTrafficObservationEnabled() {
+		choice.audit = s.routes(members).poolAudit(metadata, len(pool))
+	}
 	if choice.selection.Comparison != nil {
 		defer func() {
 			if err != nil {
@@ -295,9 +298,6 @@ func (s *Smart) listenPrimary(ctx context.Context, metadata *C.Metadata) (pc C.P
 			var cancel context.CancelFunc
 			ctx, cancel = context.WithTimeout(ctx, C.DefaultUDPTimeout)
 			defer cancel()
-		}
-		if choice.flowID != "" && statistic.SmartTrafficObservationEnabled() {
-			choice.audit = map[string]int{"pool": len(pool)}
 		}
 		plan.expand = len(pool) > 1
 		if plan.expand {

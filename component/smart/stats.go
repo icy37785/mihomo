@@ -70,6 +70,7 @@ type StatsRecord struct {
 
 // MediaSample is the latest independent delivery verdict, scoped by CDN and network.
 type MediaSample struct {
+	Slow bool  `json:"slow,omitempty"`
 	At   int64 `json:"at"`
 	Rate int64 `json:"rate"`
 }

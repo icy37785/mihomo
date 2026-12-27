@@ -62,10 +62,10 @@ func TestSmartServiceHistory(t *testing.T) {
 			s.businessHealth().deliveryResult(&d, now)
 		}
 	}
-	require.Nil(t, s.planDelivery(t.Context(), m, all, all[:2], a).preferred)
-	require.Equal(t, "b", s.planDelivery(t.Context(), m, all, all, a).preferred.Name())
+	require.Nil(t, s.planDelivery(t.Context(), m, all, all[:2], a, true).preferred)
+	require.Equal(t, "b", s.planDelivery(t.Context(), m, all, all, a, true).preferred.Name())
 	m.SmartBusiness = "Google"
-	require.Nil(t, s.planDelivery(t.Context(), m, all, all, a).preferred)
+	require.Nil(t, s.planDelivery(t.Context(), m, all, all, a, true).preferred)
 	var h serviceHistory
 	h.observe(&smartDelivery{Outcome: "response"}, now)
 	require.Zero(t, h.estimate(now.Add(31*time.Minute)).samples)
@@ -118,9 +118,9 @@ func TestSmartPersistentSilenceRequiresProvenPeer(t *testing.T) {
 			record(b, i, "response")
 		}
 	}
-	require.Nil(t, s.planDelivery(t.Context(), m, all, all, a).preferred)
+	require.Nil(t, s.planDelivery(t.Context(), m, all, all, a, true).preferred)
 	record(b, 63, "response")
-	require.Equal(t, "b", s.planDelivery(t.Context(), m, all, all, a).preferred.Name())
+	require.Equal(t, "b", s.planDelivery(t.Context(), m, all, all, a, true).preferred.Name())
 }
 
 func TestSmartOrdinaryRaceDistinctRoutes(t *testing.T) {

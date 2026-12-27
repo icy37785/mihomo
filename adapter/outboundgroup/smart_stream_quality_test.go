@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/metacubex/mihomo/component/smart"
 	"github.com/metacubex/mihomo/component/smartexternal"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/tunnel/statistic"
@@ -258,7 +259,9 @@ func TestStreamCapacityHistoryLimits(t *testing.T) {
 	now := time.Now()
 	key := streamKey{"googlevideo.com", "deadbeefdeadbeefdeadbeefdeadbeef", C.TCP}
 	s := newTCPContractGroup(t)
-	save := func(start, at time.Duration, rate int64) { s.saveMedia(key, now.Add(start), now.Add(at), rate) }
+	save := func(start, at time.Duration, rate int64) {
+		s.saveMedia(key, now.Add(start), smart.MediaSample{At: now.Add(at).UnixMilli(), Rate: rate})
+	}
 	restored := func() *Smart { r := newTCPContractGroup(t); r.configName = s.configName; return r }
 	save(-3*time.Hour, -2*time.Hour, 0)
 	save(-3*time.Hour, -time.Hour, 2<<20)
@@ -308,4 +311,174 @@ func TestStreamCapacityReordersCachedWinner(t *testing.T) {
 	picks, pinned, _, _, _ := s.dialCandidates(t.Context(), m, all, true)
 	require.False(t, pinned)
 	requireDeliveryPaths(t, []C.Proxy{b, a}, picks)
+}
+
+func TestStreamScopeRequiresCDN(t *testing.T) {
+	m := fallbackMetadata()
+	m.SmartBusiness = "YouTube"
+	for _, host := range []string{"www.youtube.com", "i.ytimg.com", "googlevideo.com.example.org", "", "192.0.2.1"} {
+		m.Host = host
+		require.Empty(t, streamScope(m), host)
+	}
+	m.ObservationHost = "R1.GoogleVideo.Com."
+	require.Equal(t, "googlevideo.com", streamScope(m))
+	m.ObservationHost = "i.ytimg.com"
+	m.Host = "r1.googlevideo.com"
+	require.Empty(t, streamScope(m))
+}
+
+func TestStreamSlowProbation(t *testing.T) {
+	now := time.Now()
+	var v streamStatus
+	a := &smartDelivery{FlowID: "a", started: now.Add(-time.Second)}
+	require.True(t, v.live("media_slow", a, now))
+	require.False(t, v.avoided(now.Add(3*time.Minute)))
+	require.Negative(t, v.score(now.Add(13*time.Minute)))
+	require.Zero(t, v.score(now.Add(16*time.Minute)))
+	b := &smartDelivery{FlowID: "b", started: now.Add(4 * time.Minute)}
+	require.True(t, v.live("media_slow", b, now.Add(5*time.Minute)))
+	require.Greater(t, v.score(now.Add(15*time.Minute)), v.score(now.Add(9*time.Minute)))
+	require.Negative(t, v.score(now.Add(22*time.Minute)))
+	require.Zero(t, v.score(now.Add(36*time.Minute)))
+	require.False(t, v.avoided(now.Add(9*time.Minute)))
+	v.recent[0] = streamProof{at: now.Add(8 * time.Minute), rate: 2 << 20, bytes: 8 << 20}
+	require.Greater(t, v.score(now.Add(9*time.Minute)), 1.)
+}
+
+func TestSmartPoolAudit(t *testing.T) {
+	m := fallbackMetadata()
+	m.SmartBusiness = "YouTube"
+	a := &smartMemberIndex{ids: map[string]string{"one": "a", "two": "b", "alias": "a"}}
+	b := &smartMemberIndex{ids: map[string]string{"renamed": "b", "two": "a"}}
+	c := &smartMemberIndex{ids: map[string]string{"one": "c", "two": "b"}}
+	x := a.poolAudit(m, 1)
+	require.Equal(t, 2, x["exits"])
+	require.NotContains(t, x, "video_cdn")
+	m.Host = "v.googlevideo.com"
+	require.Equal(t, 1, a.poolAudit(m, 2)["video_cdn"])
+	require.NotContains(t, x, "video_cdn")
+	require.Equal(t, x["pool_id"], b.poolAudit(m, 2)["pool_id"])
+	require.NotEqual(t, x["pool_id"], c.poolAudit(m, 2)["pool_id"])
+}
+
+func TestStreamProbationRanksEligibleAlternatives(t *testing.T) {
+	a, b := contractEchoProxy(t, "a"), contractEchoProxy(t, "b")
+	all := []C.Proxy{a, b}
+	s := newTCPContractGroup(t, all...)
+	m := fallbackMetadata()
+	m.Host = "v.googlevideo.com"
+	now := time.Now()
+	for i, p := range all {
+		var v streamStatus
+		at := now.Add(-time.Duration(3+i*10) * time.Minute)
+		require.True(t, v.live("media_slow", &smartDelivery{FlowID: p.Name(), started: at}, at))
+		s.streams().Set(streamKey{streamScope(m), routeID(p), C.TCP}, v)
+	}
+	picks, changed := s.preferStream(m, all, all[:1], true)
+	require.True(t, changed)
+	require.Equal(t, "b", picks[0].Name())
+}
+
+func TestStreamDeferSlowRace(t *testing.T) {
+	a, b, c := contractEchoProxy(t, "cached"), contractEchoProxy(t, "slow"), contractEchoProxy(t, "healthy")
+	all := []C.Proxy{a, b, c}
+	s := newTCPContractGroup(t, all...)
+	m := fallbackMetadata()
+	m.Host = "r1.googlevideo.com"
+	now := time.Now()
+	var v streamStatus
+	require.True(t, v.live("media_slow", &smartDelivery{started: now.Add(-6 * time.Minute), FlowID: "bad"}, now.Add(-5*time.Minute)))
+	s.streams().Set(streamKey{streamScope(m), routeID(b), C.TCP}, v)
+	_, pool := s.dialMembers(t.Context(), m, false, false)
+	requireDeliveryPaths(t, []C.Proxy{a, c}, pool)
+	requireDeliveryPaths(t, []C.Proxy{c}, s.cachedAlternates(t.Context(), m, all, pool, a, &smartExternalChoice{}))
+	requireDeliveryPaths(t, all[:2], s.streamCandidates(m, all, all[:2], now))
+	m.SmartAttempt = 2
+	requireDeliveryPaths(t, all, s.streamCandidates(m, all, all, now))
+}
+
+func TestStreamSlowHistoryWhileRunning(t *testing.T) {
+	s := newTCPContractGroup(t)
+	now := time.Now()
+	key := streamKey{"googlevideo.com", "0123456789abcdef0123456789abcdef", C.TCP}
+	ms := int64(51)
+	d := &smartDelivery{stream: key.scope, EndpointID: key.id, Network: "tcp", Outcome: "response", Downloaded: 12 << 20, FirstResponseMS: &ms, SustainedRate: 41000, started: now.Add(-4*time.Hour - time.Minute)}
+	require.True(t, s.streamResult(d, now.Add(-4*time.Hour)))
+	for _, group := range []*Smart{s, newTCPContractGroup(t)} {
+		group.configName = s.configName
+		score, _ := group.streamRank(key, now)
+		require.Negative(t, score)
+		score, _ = group.streamRank(key, now.Add(21*time.Hour))
+		require.Negative(t, score)
+		score, _ = group.streamRank(key, now.Add(streamSlowHintAge))
+		require.Zero(t, score)
+	}
+	d.SustainedRate = 2 << 20
+	d.started = now.Add(-time.Minute)
+	s.streamResult(d, now)
+	score, _ := s.streamRank(key, now)
+	require.Greater(t, score, 1.)
+}
+
+func TestStreamRecoveryOnlyClearsOwnHint(t *testing.T) {
+	s := newTCPContractGroup(t)
+	key := streamKey{"googlevideo.com", "0123456789abcdef0123456789abcdef", C.TCP}
+	now := time.Now()
+	for _, at := range []time.Time{now.Add(-time.Hour), now} {
+		s.saveMedia(key, at.Add(-time.Second), smart.MediaSample{At: at.UnixMilli(), Slow: true})
+	}
+	read := func() float64 {
+		r := newTCPContractGroup(t)
+		r.configName = s.configName
+		score, _ := r.streamRank(key, now)
+		return score
+	}
+	s.saveMedia(key, now.Add(-time.Hour), smart.MediaSample{})
+	require.Negative(t, read())
+	s.saveMedia(key, now, smart.MediaSample{})
+	require.Zero(t, read())
+}
+
+func TestStreamCachedAlternateQuality(t *testing.T) {
+	a, b, c := contractEchoProxy(t, "first"), contractEchoProxy(t, "unknown"), contractEchoProxy(t, "fast")
+	all := []C.Proxy{a, b, c}
+	s := newTCPContractGroup(t, all...)
+	m := fallbackMetadata()
+	m.Host = "r1.googlevideo.com"
+	s.streams().Set(streamKey{streamScope(m), routeID(c), C.TCP}, provenMediaRoute(time.Now()))
+	eligible := map[string]C.Proxy{a.Name(): a, b.Name(): b, c.Name(): c}
+	got := s.distinctAlternates(t.Context(), m, all, all, a, &smartExternalChoice{}, eligible, all)
+	requireDeliveryPaths(t, []C.Proxy{c, b}, got)
+}
+
+func TestStreamRestoredPenaltyCannotWinInitialRace(t *testing.T) {
+	a, b, c := contractEchoProxy(t, "cached"), contractEchoProxy(t, "slow"), contractEchoProxy(t, "healthy")
+	all := []C.Proxy{a, b, c}
+	s := newTCPContractGroup(t, all...)
+	m := fallbackMetadata()
+	m.Host = "r1.googlevideo.com"
+	now := time.Now()
+	key := streamKey{streamScope(m), routeID(b), C.TCP}
+	s.streams().Set(key, streamStatus{hint: smart.MediaSample{At: now.Add(-5 * time.Minute).UnixMilli(), Slow: true}})
+	requireDeliveryPaths(t, []C.Proxy{a, c}, s.streamCandidates(m, all, all, now))
+	requireDeliveryPaths(t, all, s.streamCandidates(m, all, all, now.Add(20*time.Minute)))
+	s.streams().Set(key, streamStatus{hint: smart.MediaSample{At: now.Add(-time.Minute).UnixMilli()}})
+	requireDeliveryPaths(t, all, s.streamCandidates(m, all, all, now))
+	m.SmartAttempt = 2
+	requireDeliveryPaths(t, all, s.streamCandidates(m, all, all, now))
+}
+
+func TestStreamNextDaySlowTrial(t *testing.T) {
+	a, b := contractEchoProxy(t, "slow"), contractEchoProxy(t, "peer")
+	all := []C.Proxy{a, b}
+	s := newTCPContractGroup(t, all...)
+	m := fallbackMetadata()
+	m.Host = "r1.googlevideo.com"
+	now := time.Now()
+	key := streamKey{streamScope(m), routeID(a), C.TCP}
+	s.streams().Set(key, streamStatus{hint: smart.MediaSample{At: now.Add(-25 * time.Hour).UnixMilli(), Slow: true}})
+	requireDeliveryPaths(t, all, s.streamCandidates(m, all, all, now))
+	ranked, changed := s.preferStream(m, all, all, true)
+	require.True(t, changed)
+	requireDeliveryPaths(t, []C.Proxy{b, a}, ranked)
 }

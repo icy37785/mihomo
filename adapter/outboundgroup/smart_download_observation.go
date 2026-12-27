@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -138,6 +139,24 @@ type smartDownloadEvent struct {
 	Reference     float64   `json:"reference_bytes_per_second,omitempty"`
 }
 
+func (o *smartDownloadObserver) observeFirstReply(info *statistic.TrackerInfo, now time.Time, down int64) {
+	d, s := o.delivery, o.group
+	if d == nil || d.stream != "" || d.Network != "tcp" || d.business == "" || d.EndpointID == "" || !lateSmallReply(d.first.Load()-1, down) {
+		return
+	}
+	if s.ctx.Err() != nil || s.selected.Load() != "" || d.ConfigurationID != smartexternal.Default.Identity().ConfigurationID ||
+		!slices.Equal(info.Chain, d.chain) || info.DownloadDegraded() {
+		return
+	}
+	d.lateObserved = true
+	if action := s.businessHealth().observeLate(d, now); action != "" {
+		d.HealthAction = action
+		if action == "late_avoid" {
+			d.invalidateWinner(s)
+		}
+	}
+}
+
 func (o *smartDownloadObserver) observe(tracker statistic.Tracker, now time.Time, closed bool) {
 	info := tracker.Info()
 	o.mu.Lock()
@@ -156,6 +175,9 @@ func (o *smartDownloadObserver) observe(tracker statistic.Tracker, now time.Time
 	reason, rate, reference := o.quality.observe(o.last, now, up-o.upload, down-o.download)
 	if !closed {
 		o.observeStream(info, now, up, down, rate)
+		if o.download == 0 && down > 0 {
+			o.observeFirstReply(info, now, down)
+		}
 	}
 	if o.delivery != nil {
 		o.delivery.sample(rate, o.quality.start.IsZero())
@@ -239,7 +261,7 @@ func smartMediaDomain(host string) string {
 	return ""
 }
 
-func smartMediaScope(m *C.Metadata) string {
+func streamScope(m *C.Metadata) string {
 	if m.Type == C.INNER || m.DstPort != 443 {
 		return ""
 	}

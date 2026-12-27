@@ -2,6 +2,7 @@ package outboundgroup
 
 import (
 	"context"
+	"sort"
 	"sync"
 	"time"
 
@@ -16,6 +17,7 @@ type smartDialHealth struct {
 	mu          sync.Mutex
 	progressive bool
 	pending     map[deliveryKey]int
+	latePaths   *lru.LruCache[string, [2]latePath]
 	targets     *lru.LruCache[deliveryKey, targetFailures]
 	delivery    *lru.LruCache[deliveryKey, deliveryState]
 	members     []C.Proxy
@@ -287,8 +289,28 @@ func (s *Smart) distinctAlternates(ctx context.Context, m *C.Metadata, members, 
 		scope := businessScope(m)
 		s.preferAlternates(scope, ids, other)
 		s.preferAlternates(scope, ids, shared)
+		// Preserve hop independence and explicit priorities. Compare immutable
+		// scores: a concurrent transfer may update the cache during the sort.
+		if cdn := streamScope(m); cdn != "" && len(s.policyPriority) == 0 {
+			now := time.Now()
+			for _, list := range [][]C.Proxy{other, shared} {
+				if len(list) < 2 {
+					continue
+				}
+				scores := make(map[string]float64, len(list))
+				for _, p := range list {
+					scores[p.Name()], _ = s.streamRank(streamKey{cdn, ids[p.Name()], C.TCP}, now)
+				}
+				sort.SliceStable(list, func(i, j int) bool { return scores[list[i].Name()] > scores[list[j].Name()] })
+			}
+		}
 	}
 	candidates := s.orderBusinessTCP(ctx, members, append(other, shared...))
+	if len(candidates) > 2 && s.adaptive == nil && s.fallback == nil && !s.isBackup(ctx) && canSpreadDelivery(m) && choice.proxy == nil {
+		if s.rotateReserve(ctx, m, members, first, candidates, time.Now()) && choice.audit != nil {
+			choice.audit["delivery_trial"] = 1
+		}
+	}
 	if len(candidates) > 2 {
 		candidates = candidates[:2]
 	}
@@ -321,4 +343,59 @@ func distinctTCPRoutes(ids map[string]string, ranked []C.Proxy) []C.Proxy {
 		return ranked
 	}
 	return unique
+}
+
+// Only rotate the second reserve when neither backup has proven quality. Never add a dial, start an earlier race or move the primary.
+func (s *Smart) rotateReserve(ctx context.Context, m *C.Metadata, members []C.Proxy, first C.Proxy, list []C.Proxy, now time.Time) bool {
+	h := s.businessHealth()
+	key := deliveryKey{id: routeID(first), service: businessScope(m)}
+	tier, hop := s.getPriorityFactor(first.Name()), smartHop(first)
+	if len(list) < 3 || s.getPriorityFactor(list[1].Name()) != tier {
+		return false
+	}
+	backupIDs := [2]string{routeID(list[0]), routeID(list[1])}
+	h.mu.Lock()
+	if h.delivery == nil {
+		h.mu.Unlock()
+		return false
+	}
+	state, _ := h.delivery.Get(key)
+	baseline := state.history.estimate(now)
+	due := baseline.degraded() && now.Sub(state.reserveTrial) >= 30*time.Second
+	for _, id := range backupIDs {
+		v, _ := h.delivery.Get(deliveryKey{id: id, service: key.service})
+		e := v.history.estimate(now)
+		if e.reliable() || e.relativeTo(baseline, false) {
+			due = false
+		}
+	}
+	h.mu.Unlock()
+	if !due {
+		return false
+	}
+	for offset := 0; offset < len(list)-2; offset++ {
+		i := 2 + (int(now.Unix()/30)+offset)%(len(list)-2)
+		p := list[i]
+		if s.getPriorityFactor(p.Name()) != tier || hop != "" && hop == smartHop(p) || s.sharedFailedHop(ctx, p) || h.delayed(members, p, now) {
+			continue
+		}
+		peer := deliveryKey{id: routeID(p), service: key.service}
+		h.mu.Lock()
+		current, ok := h.delivery.Get(key)
+		if !ok || now.Sub(current.reserveTrial) < 30*time.Second {
+			h.mu.Unlock()
+			return false
+		}
+		v, _ := h.delivery.Get(peer)
+		e := v.history.estimate(now)
+		if e.samples < 3 && e.loss == 0 && e.slowRate == 0 && !v.quality.onProbation(now) {
+			current.reserveTrial = now
+			h.delivery.Set(key, current)
+			h.mu.Unlock()
+			list[1], list[i] = list[i], list[1]
+			return true
+		}
+		h.mu.Unlock()
+	}
+	return false
 }

@@ -16,19 +16,21 @@ import (
 const deliveryInterval = 2 * time.Minute
 
 type deliveryBucket struct {
-	epoch            int64
-	samples, replies int
-	loss, cost       float64
-	slow             int
+	epoch             int64
+	samples, replies  int
+	loss, cost        float64
+	slow, independent int
 }
 type serviceHistory struct {
-	issue   time.Time
-	buckets [6]deliveryBucket
+	issue, lastStall time.Time
+	stallRequest     string
+	buckets          [6]deliveryBucket
 }
 type deliveryEstimate struct {
 	samples, replies int
 	loss, risk, cost float64
 	slowRate         float64
+	independent      int
 }
 
 func (r *serviceHistory) observe(d *smartDelivery, now time.Time) {
@@ -66,6 +68,10 @@ func (r *serviceHistory) observe(d *smartDelivery, now time.Time) {
 		b.cost += elapsed
 		if elapsed >= 1000 {
 			b.slow++
+			if !d.started.Before(r.lastStall) && (d.RequestID == "" || r.stallRequest != d.RequestID) {
+				b.independent++
+				r.lastStall, r.stallRequest = now, d.RequestID
+			}
 		}
 	}
 }
@@ -85,6 +91,7 @@ func (r *serviceHistory) estimate(now time.Time) (e deliveryEstimate) {
 		e.risk += weight * b.loss
 		total += weight * float64(b.samples)
 		e.cost += weight * b.cost
+		e.independent += b.independent
 		e.slowRate += weight * float64(b.slow)
 		replies += weight * float64(b.replies)
 	}
@@ -110,9 +117,36 @@ func (a deliveryEstimate) prefers(b deliveryEstimate) bool {
 	return a.replies >= 12 && b.replies >= 12 && a.cost >= 500 && b.cost*2 < a.cost && b.risk < .02 && b.risk <= a.risk
 }
 
+// Only real replies from the same service qualify. A probe supplies
+// neither the sample count nor the delivery cost.
+func (e deliveryEstimate) reliable() bool {
+	return e.replies >= 12 && e.cost < 500 && e.risk < .02 && e.slowRate < .1
+}
+
+func (e deliveryEstimate) degraded() bool {
+	return e.independent >= 3 && (e.slowRate >= .25 || e.slowRate >= .10 && e.cost >= 500)
+}
+
+func (e deliveryEstimate) stalling() bool {
+	return e.independent >= 3 && e.slowRate >= .25
+}
+
+// A small sample may change the head start only. Never evict the incumbent
+// on this evidence, or send traffic to an unmeasured primary.
+func (e deliveryEstimate) relativeTo(native deliveryEstimate, cold bool) bool {
+	if e.replies < 6 || e.cost >= 900 || e.risk >= .02 || e.slowRate >= .15 {
+		return false
+	}
+	return cold || e.cost <= native.cost*.75 && e.slowRate*2 <= native.slowRate
+}
+
 type deliveryPlan struct {
-	preferred C.Proxy
-	deferred  map[string]bool
+	relative            bool
+	reason              string
+	native, replacement deliveryEstimate
+	probation, cold     bool
+	preferred           C.Proxy
+	deferred            map[string]bool
 }
 
 func (p deliveryPlan) candidates(list []C.Proxy) []C.Proxy {
@@ -128,9 +162,41 @@ func (p deliveryPlan) candidates(list []C.Proxy) []C.Proxy {
 	return keep
 }
 
+// A target-specific skip protects the cached entry, not its aliases. Use
+// one exclusion set for the initial dial, ranking and any lazy reserves.
+func (s *Smart) replacementCandidates(m *C.Metadata, members, selected, pool []C.Proxy, cached string) ([]C.Proxy, []C.Proxy, bool) {
+	ids := s.routes(members).ids
+	skipped := ids[cached]
+	exclude := deliveryPlan{deferred: map[string]bool{cached: true}}
+	for _, p := range pool {
+		if ids[p.Name()] == skipped {
+			exclude.deferred[p.Name()] = true
+		}
+	}
+	candidates, remaining := exclude.candidates(selected), exclude.candidates(pool)
+	if len(candidates) == 0 {
+		// Cached alternatives can all identify the same exit. Rebuild from
+		// eligible members without relaxing host or download exclusions.
+		eligible := s.eligibleMembers(m, remaining, false)
+		if len(eligible) == 0 {
+			return selected, pool, false
+		}
+		ranked, _ := s.filterProxies(m, m.WildcardTarget, nil, nil, remaining, maxSelected, false, nil)
+		for _, p := range ranked {
+			if eligible[p.Name()] != nil {
+				candidates = append(candidates, p)
+			}
+		}
+		if len(candidates) == 0 {
+			return selected, pool, false
+		}
+	}
+	return candidates, remaining, true
+}
+
 // Compute the preference and its exclusions together. The initial ranking,
 // external selection and lazy reserves must see the same eligible paths.
-func (s *Smart) planDelivery(ctx context.Context, m *C.Metadata, members, pool []C.Proxy, first C.Proxy) (plan deliveryPlan) {
+func (s *Smart) planDelivery(ctx context.Context, m *C.Metadata, members, pool []C.Proxy, first C.Proxy, cached bool) (plan deliveryPlan) {
 	h := s.businessHealth()
 	now := time.Now()
 	scope := businessScope(m)
@@ -138,14 +204,21 @@ func (s *Smart) planDelivery(ctx context.Context, m *C.Metadata, members, pool [
 	h.mu.Lock()
 	if h.delivery == nil {
 		h.mu.Unlock()
+		plan.reason = "delivery_no_history"
 		return
 	}
 	state, _ := h.delivery.Get(deliveryKey{id: current, service: scope})
 	route, _ := h.delivery.Get(deliveryKey{id: current})
 	h.mu.Unlock()
 	native := state.history.estimate(now)
+	plan.native = native
+	interactive := canSpreadDelivery(m) && !s.isBackup(ctx)
+	plan.probation = interactive && state.quality.onProbation(now)
+	plan.cold = interactive && !cached && native.replies < 3
+	compare := plan.probation || plan.cold || interactive && native.degraded()
 	bulk := (state.downloads != nil || smartRequestPurpose(m) == "download") && streamScope(m) == "" && now.Sub(route.bulkSuccess) > 15*time.Minute
-	if native.samples < 16 && !bulk {
+	if native.samples < 16 && !bulk && !compare {
+		plan.reason = "delivery_keep_native"
 		return
 	}
 	ids := s.routes(members).ids
@@ -156,6 +229,7 @@ func (s *Smart) planDelivery(ctx context.Context, m *C.Metadata, members, pool [
 		bulk  bool
 	}
 	var candidates []candidate
+	var probation bool
 	h.mu.Lock()
 	for _, p := range pool {
 		id := ids[p.Name()]
@@ -168,12 +242,17 @@ func (s *Smart) planDelivery(ctx context.Context, m *C.Metadata, members, pool [
 			shared, _ := h.delivery.Get(deliveryKey{id: id})
 			proven = now.Sub(shared.bulkSuccess) <= 15*time.Minute && !shared.downloads.probation(now)
 		}
+		if v.quality.onProbation(now) {
+			probation = true
+			continue
+		}
 		if known || proven {
 			candidates = append(candidates, candidate{p, v.history.estimate(now), proven})
 		}
 	}
 	h.mu.Unlock()
 	best := native
+	var sameTier, measured, filtered, cooling bool
 	var eligible map[string]C.Proxy
 	for _, c := range candidates {
 		p, score := c.proxy, c.score
@@ -181,18 +260,49 @@ func (s *Smart) planDelivery(ctx context.Context, m *C.Metadata, members, pool [
 		if s.getPriorityFactor(name) != tier {
 			continue
 		}
+		sameTier = true
+		measured = measured || score.replies >= 6
 		download := c.bulk && (score.samples < 16 || score.risk < .02)
-		if !native.prefers(score) && !download {
+		strong := native.prefers(score) || download || compare && score.reliable() && (plan.probation || plan.cold || score.cost < native.cost)
+		relative := !strong
+		if relative && (!compare || bulk || !score.relativeTo(native, plan.cold) || smartHop(first) != "" && smartHop(first) == smartHop(p)) {
 			continue
 		}
 		if eligible == nil {
 			eligible = s.eligibleMembers(m, s.downloadCandidates(m, pool), false)
 		}
-		if eligible[name] == nil || s.sharedFailedHop(ctx, p) || h.delayed(members, p, now) {
+		if eligible[name] == nil {
+			filtered = true
 			continue
 		}
-		if plan.preferred == nil || score.risk < best.risk || score.risk == best.risk && score.replies >= 12 && score.cost < best.cost {
+		if s.sharedFailedHop(ctx, p) || h.delayed(members, p, now) {
+			cooling = true
+			continue
+		}
+		better := score.risk < best.risk || score.risk == best.risk && score.replies >= 6 && (best.replies < 6 || score.cost < best.cost)
+		if plan.preferred != nil && plan.relative != relative {
+			better = strong
+		}
+		if plan.preferred == nil || better {
+			plan.relative = relative
 			plan.preferred, best = p, score
+		}
+	}
+	plan.replacement = best
+	if plan.preferred == nil {
+		switch {
+		case filtered:
+			plan.reason = "delivery_filtered"
+		case cooling || probation && !measured:
+			plan.reason = "delivery_cooling"
+		case !sameTier && len(candidates) > 0:
+			plan.reason = "delivery_priority"
+		case !measured:
+			plan.reason = "delivery_no_history"
+		case !compare:
+			plan.reason = "delivery_keep_native"
+		default:
+			plan.reason = "delivery_no_gain"
 		}
 	}
 	// Defer impaired paths for the first round only. A tunnel retry can still
@@ -206,7 +316,10 @@ func (s *Smart) planDelivery(ctx context.Context, m *C.Metadata, members, pool [
 		}
 		plan.deferred[p.Name()] = true
 	}
-	if native.prefers(best) {
+	deferSlow := func(e deliveryEstimate) bool {
+		return e.prefers(best) || interactive && e.stalling() && best.reliable() && e.cost > best.cost
+	}
+	if deferSlow(native) && plan.preferred != nil && !plan.probation && !plan.relative {
 		for _, p := range pool {
 			if ids[p.Name()] == current {
 				deferRoute(p)
@@ -214,7 +327,7 @@ func (s *Smart) planDelivery(ctx context.Context, m *C.Metadata, members, pool [
 		}
 	}
 	for _, c := range candidates {
-		if c.score.prefers(best) && s.getPriorityFactor(c.proxy.Name()) == tier {
+		if deferSlow(c.score) && s.getPriorityFactor(c.proxy.Name()) == tier {
 			deferRoute(c.proxy)
 		}
 	}
@@ -395,7 +508,7 @@ func (s *Smart) reserveDelivery(ctx context.Context, m *C.Metadata, members, poo
 			continue
 		}
 		score := state.history.estimate(now)
-		if !score.canOffloadFrom(baseline) {
+		if state.quality.onProbation(now) || !score.canOffloadFrom(baseline) {
 			continue
 		}
 		if c.load < minimum {

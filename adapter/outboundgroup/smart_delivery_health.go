@@ -29,21 +29,23 @@ type deliveryKey struct {
 }
 type deliveryState struct {
 	smartDialSample
-	lastFailure time.Time
-	request     string
-	quality     serviceQuality
-	history     serviceHistory
-	downloads   *downloadHealth
-	bulkSuccess time.Time
+	lastFailure  time.Time
+	request      string
+	quality      serviceQuality
+	history      serviceHistory
+	downloads    *downloadHealth
+	bulkSuccess  time.Time
+	reserveTrial time.Time
 }
 
 // Keep only the last 32 classified outcomes. Silence and interrupted reads
 // provide weaker evidence than a failed handshake and never implicate a hop.
 type serviceQuality struct {
 	burst                        *silentBurst
+	severe, probationUntil       time.Time
 	since, lastIssue, avoidUntil time.Time
 	request                      string
-	silent, interrupted          uint32
+	silent, interrupted, late    uint32
 	samples                      int
 }
 
@@ -78,12 +80,37 @@ func (q *serviceQuality) burstAvoid(d *smartDelivery, now time.Time) bool {
 	return false
 }
 
+func lateSmallReply(firstMS, down int64) bool { return firstMS >= 3000 && down < 256<<10 }
+
+func (d *smartDelivery) lateReply() bool {
+	return d.Network == "tcp" && d.Outcome == "response" && d.FirstResponseMS != nil && lateSmallReply(*d.FirstResponseMS, d.Downloaded)
+}
+
 func (q *serviceQuality) observe(d *smartDelivery, now time.Time) string {
+	if d.lateObserved {
+		return ""
+	}
+	if q.onProbation(now) && !d.started.Before(q.avoidUntil) && !d.started.Before(q.lastIssue) && d.stream == "" && d.Network == "tcp" &&
+		d.Outcome == "response" && d.FirstResponseMS != nil && *d.FirstResponseMS+d.TCPDialMS < 1000 &&
+		(d.RequestID == "" || d.RequestID != q.request) {
+		*q = serviceQuality{since: now}
+		return "late_recovered"
+	}
+	return q.record(d, now, d.stream == "" && d.lateReply())
+}
+
+func (q *serviceQuality) onProbation(now time.Time) bool {
+	return !now.Before(q.avoidUntil) && now.Before(q.probationUntil)
+}
+
+func (q *serviceQuality) record(d *smartDelivery, now time.Time, late bool) string {
 	if d.started.Before(q.avoidUntil) || now.Before(q.avoidUntil) {
 		return ""
 	}
 	if now.Sub(q.since) >= 90*time.Second {
-		*q = serviceQuality{since: now}
+		// A pair of severe stalls may straddle a bucket boundary. Preserve
+		// the independence guard and the bounded recovery deadline.
+		*q = serviceQuality{since: now, severe: q.severe, lastIssue: q.lastIssue, request: q.request, avoidUntil: q.avoidUntil, probationUntil: q.probationUntil}
 	}
 	if q.burstAvoid(d, now) {
 		return "silent_burst_avoid"
@@ -93,21 +120,37 @@ func (q *serviceQuality) observe(d *smartDelivery, now time.Time) string {
 	}
 	q.silent <<= 1
 	q.interrupted <<= 1
+	q.late <<= 1
 	if q.samples < 32 {
 		q.samples++
 	}
-	if d.Outcome == "response" {
+	if d.Outcome == "response" && !late {
 		return ""
 	}
 	q.lastIssue, q.request = now, d.RequestID
 	action := ""
-	switch d.Outcome {
-	case "no_response":
+	switch {
+	case late:
+		// Count independent late first reads, never the head start of a different dial.
+		q.late |= 1
+		ms := d.first.Load() - 1
+		if d.FirstResponseMS != nil {
+			ms = *d.FirstResponseMS
+		}
+		pair := false
+		if ms >= 5000 {
+			pair = !q.severe.IsZero() && now.Sub(q.severe) <= 90*time.Second
+			q.severe = now
+		}
+		if n := bits.OnesCount32(q.late); pair || n >= 3 && n*5 >= q.samples {
+			action = "late_avoid"
+		}
+	case d.Outcome == "no_response":
 		q.silent |= 1
 		if bits.OnesCount32(q.silent) >= 3 {
 			action = "silent_avoid"
 		}
-	case "response_then_error":
+	case d.Outcome == "response_then_error":
 		q.interrupted |= 1
 		if n := bits.OnesCount32(q.interrupted); n >= 5 && n*5 >= q.samples*2 {
 			action = "interrupted_avoid"
@@ -115,6 +158,9 @@ func (q *serviceQuality) observe(d *smartDelivery, now time.Time) string {
 	}
 	if action != "" {
 		*q = serviceQuality{avoidUntil: now.Add(45 * time.Second), request: d.RequestID}
+		if action == "late_avoid" {
+			q.probationUntil = q.avoidUntil.Add(5 * time.Minute)
+		}
 	}
 	return action
 }
@@ -134,6 +180,61 @@ func deliveryKeys(id, service, hop string) [3]deliveryKey {
 	return [3]deliveryKey{{id, service, false}, {id, "", false}, {hop, "", true}}
 }
 
+func (h *smartDialHealth) initDeliveryLocked() {
+	if h.delivery == nil {
+		h.delivery = lru.New(lru.WithSize[deliveryKey, deliveryState](8192), lru.WithAge[deliveryKey, deliveryState](3600))
+	}
+}
+
+// Keep two recent independent routes per service. A shared slowdown
+// weakens the evidence for eviction, but never erases observed latency.
+// Called under h.mu for both live and terminal first-read samples.
+type latePath struct {
+	id, hop, request string
+	at               time.Time
+}
+
+func (h *smartDialHealth) recordLate(q *serviceQuality, d *smartDelivery, now time.Time) string {
+	before := *q
+	action := q.record(d, now, true)
+	if action == "" && !q.lastIssue.After(before.lastIssue) {
+		return ""
+	}
+	if h.latePaths == nil {
+		h.latePaths = lru.New(lru.WithSize[string, [2]latePath](1024), lru.WithAge[string, [2]latePath](60))
+	}
+	paths, _ := h.latePaths.Get(d.business)
+	latest := [2]latePath{{d.EndpointID, d.hop, d.RequestID, now}}
+	for _, p := range paths {
+		if p.id == "" || p.id == d.EndpointID || d.hop != "" && p.hop == d.hop || d.RequestID != "" && p.request == d.RequestID || now.Sub(p.at) > 30*time.Second {
+			continue
+		}
+		latest[1] = p
+		if action == "late_avoid" {
+			// Keep prior independent evidence, suppress only this escalation.
+			*q = before
+			q.lastIssue, q.request = now, d.RequestID
+			action = "late_shared"
+		}
+		break
+	}
+	h.latePaths.Set(d.business, latest)
+	return action
+}
+
+// First read is observable long before a keep-alive connection closes.
+// Update only the service window, never a terminal outcome or hop health.
+func (h *smartDialHealth) observeLate(d *smartDelivery, now time.Time) string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.initDeliveryLocked()
+	k := deliveryKey{id: d.EndpointID, service: d.business}
+	v, _ := h.delivery.Get(k)
+	action := h.recordLate(&v.quality, d, now)
+	h.delivery.Set(k, v)
+	return action
+}
+
 // Update all scopes under one lock. Overlapping connections and retries of
 // the same tunnel request cannot independently escalate a failing path.
 func (h *smartDialHealth) deliveryResult(d *smartDelivery, now time.Time) string {
@@ -144,9 +245,7 @@ func (h *smartDialHealth) deliveryResult(d *smartDelivery, now time.Time) string
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.delivery == nil {
-		h.delivery = lru.New(lru.WithSize[deliveryKey, deliveryState](8192), lru.WithAge[deliveryKey, deliveryState](3600))
-	}
+	h.initDeliveryLocked()
 	action := ""
 	// Only an explicit reset can count against a substantial transfer.
 	// Other post-response errors remain diagnostic and cannot prove recovery.
@@ -190,11 +289,17 @@ func (h *smartDialHealth) deliveryResult(d *smartDelivery, now time.Time) string
 			}
 		}
 		if i == 0 && !failed {
-			if a := v.quality.observe(d, now); a != "" {
+			var a string
+			if !d.lateObserved && d.stream == "" && d.lateReply() {
+				a = h.recordLate(&v.quality, d, now)
+			} else {
+				a = v.quality.observe(d, now)
+			}
+			if a != "" {
 				action = a
 			}
 			h.delivery.Set(k, v)
-			if soft {
+			if soft || d.lateReply() {
 				return action
 			}
 		}

@@ -64,6 +64,7 @@ func TestSmartSilentVideoUDP(t *testing.T) {
 	s := newTCPContractGroup(t, all...)
 	m := fallbackMetadata()
 	m.SmartBusiness = "YouTube"
+	m.Host = "r1.googlevideo.com"
 	m.NetWork = C.UDP
 	key := s.unwrapKey(m)
 	s.store.StoreUnwrapResult(s.Name(), s.configName, key, all[:1])
@@ -137,7 +138,7 @@ func TestSmartBulkPrefersProvenTransfer(t *testing.T) {
 	}
 	record("a", 1<<20, "response")
 	record("b", 9<<20, "response")
-	require.Equal(t, "b", s.planDelivery(t.Context(), m, all, all, a).preferred.Name())
+	require.Equal(t, "b", s.planDelivery(t.Context(), m, all, all, a, true).preferred.Name())
 	record("b", 10<<20, "response_then_error")
-	require.Nil(t, s.planDelivery(t.Context(), m, all, all, a).preferred)
+	require.Nil(t, s.planDelivery(t.Context(), m, all, all, a, true).preferred)
 }

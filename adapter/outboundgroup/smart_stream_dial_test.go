@@ -110,6 +110,7 @@ func TestStreamAuditFilteredWinner(t *testing.T) {
 	s := newTCPContractGroup(t, all...)
 	m := fallbackMetadata()
 	m.SmartBusiness = "YouTube"
+	m.Host = "r1.googlevideo.com"
 	now := time.Now()
 	for _, p := range all[1:] {
 		s.streams().Set(streamKey{streamScope(m), p.Name(), C.TCP}, streamStatus{fastUntil: now.Add(time.Minute)})

@@ -358,8 +358,13 @@ func (s *Smart) dialSmartTCP(ctx context.Context, metadata *C.Metadata, initial 
 	var spread C.Proxy
 	var prior int
 	ordinary := business && s.adaptive == nil && s.fallback == nil && !s.isBackup(ctx)
-	if business && !keepPin && s.adaptive == nil && len(pool) > 1 {
-		plan = s.planDelivery(ctx, metadata, members, pool, proxies[0])
+	// Protect the stored winner independently of ranking its temporary substitute.
+	temporary := ordinary && keepPin && canSpreadDelivery(metadata)
+	if temporary {
+		proxies, pool, temporary = s.replacementCandidates(metadata, members, proxies, pool, cached[0])
+	}
+	if business && (!keepPin || temporary) && s.adaptive == nil && len(pool) > 1 {
+		plan = s.planDelivery(ctx, metadata, members, pool, proxies[0], pinned && !keepPin)
 		pool = plan.candidates(pool)
 		proxies = plan.candidates(proxies)
 		if better := plan.preferred; better != nil {
@@ -384,14 +389,34 @@ func (s *Smart) dialSmartTCP(ctx context.Context, metadata *C.Metadata, initial 
 	recovered := !pinned && !priority.reselect && s.preferRecoveredExit(metadata, proxies)
 	var probe *smartRecoveryBatch
 	// Legacy recovery races can dial outside the adaptive candidate set.
-	if spread == nil && s.adaptive == nil && len(pool) == len(members) && ctx.Err() == nil && !fixed && len(proxies) == 1 && !s.isBackup(ctx) {
+	if !keepPin && s.adaptive == nil && len(pool) == len(members) && ctx.Err() == nil && !fixed && len(proxies) == 1 && !s.isBackup(ctx) {
 		probe = s.recoveryBatchForDial(s.floodKey(metadata), proxies[0].Name())
 	}
 	allow := spread == nil && initial && !fixed && !recovered && !priority.reselect && probe == nil && flight == nil && !s.suppressStats.Load()
 	choice := s.externalChoice(ctx, metadata, pool, proxies, pinned && !keepPin, allow)
 	if choice.flowID != "" && statistic.SmartTrafficObservationEnabled() {
 		priority.media.log(choice.flowID, s.Name(), choice.selection.Comparison.PreferredNode)
-		choice.audit = map[string]int{"members": len(members), "pool": beforeRetry, "after_retry": len(pool), "selected": len(proxies)}
+		choice.audit = s.routes(members).poolAudit(metadata, beforeRetry)
+		choice.audit["after_retry"], choice.audit["selected"] = len(pool), len(proxies)
+		if priority.cacheReason != "" {
+			choice.audit[string(priority.cacheReason)] = 1
+		}
+		if plan.relative {
+			choice.audit["delivery_relative"] = 1
+		}
+		if plan.preferred == nil && priority.cacheReason != "" && keepPin && spread == nil {
+			switch {
+			case len(pool) < 2:
+				choice.audit["delivery_single"] = 1
+			case plan.reason != "":
+				choice.audit[plan.reason] = 1
+			default:
+				choice.audit["delivery_bypass"] = 1
+			}
+		}
+		if temporary && plan.preferred != nil {
+			choice.audit["delivery_replacement"] = 1
+		}
 		if prior > 0 {
 			choice.audit["pending_first_response"] = prior
 		}
@@ -412,6 +437,19 @@ func (s *Smart) dialSmartTCP(ctx context.Context, metadata *C.Metadata, initial 
 		}
 		if plan.preferred != nil {
 			choice.audit["reliability_promoted"] = 1
+			choice.audit["native_replies"] = plan.native.replies
+			choice.audit["native_cost_ms"] = int(plan.native.cost)
+			choice.audit["native_slow_pct"] = int(plan.native.slowRate * 100)
+			choice.audit["promoted_replies"] = plan.replacement.replies
+			choice.audit["promoted_cost_ms"] = int(plan.replacement.cost)
+			switch {
+			case plan.probation:
+				choice.audit["delivery_probation"] = 1
+			case plan.cold:
+				choice.audit["delivery_cold"] = 1
+			case plan.native.stalling():
+				choice.audit["delivery_stalls"] = 1
+			}
 		}
 		if probe != nil {
 			choice.audit["recovery"] = 1
@@ -437,7 +475,7 @@ func (s *Smart) dialSmartTCP(ctx context.Context, metadata *C.Metadata, initial 
 		if business && choice.proxy == nil && !keepPin && !recovered && len(proxies) > 0 {
 			mediaWait = s.mediaTCPWait(ctx, metadata, proxies[0], choice.audit)
 		}
-		if mediaWait <= 0 && flight != nil && len(stages) > 1 && len(proxies) > 1 && (s.prioritySortOnly || s.getPriorityFactor(proxies[0].Name()) == s.getPriorityFactor(proxies[1].Name())) {
+		if mediaWait <= 0 && plan.preferred == nil && flight != nil && len(stages) > 1 && len(proxies) > 1 && (s.prioritySortOnly || s.getPriorityFactor(proxies[0].Name()) == s.getPriorityFactor(proxies[1].Name())) {
 			stages = stages[1:]
 			stages[0].begin = 0
 		}
@@ -724,7 +762,7 @@ func smartDialBatchBounds(total, iteration int, pinned bool) (begin, end int) {
 
 func (s *Smart) unwrapKey(metadata *C.Metadata) string {
 	target := scoreTarget(metadata)
-	if scope := smartMediaScope(metadata); target != "" && scope != "" {
+	if scope := streamScope(metadata); target != "" && scope != "" {
 		target = smart.FormatDBKey(target, scope)
 	}
 	return smart.NetScopedTarget(target, metadata.NetWork == C.UDP)
@@ -1026,7 +1064,7 @@ func (s *Smart) Proxies() []C.Proxy {
 	return s.GetProxies(false)
 }
 
-func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names []string, weights []float64, all []C.Proxy, minCount int, isUDP bool, retry *smartFloodAttempts) ([]C.Proxy, bool) {
+func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names []string, weights []float64, all []C.Proxy, minCount int, isUDP bool, retry *smartFloodAttempts) ([]C.Proxy, cacheReason) {
 	idFor := s.memberIDs(all)
 	blockedNodes := s.store.GetBlockedNodes(s.Name(), s.configName)
 	lookupTarget, extraTargets := failLookupTargets(metadata, isUDP)
@@ -1056,7 +1094,7 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 	}
 
 	selected := make([]C.Proxy, 0, minCount+1)
-	softSkipped := false
+	var skip cacheReason
 
 	for i, name := range names {
 		proxy := proxiesByName[i]
@@ -1073,14 +1111,14 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 		if failure := hostFailure(wtFailNodes, name, idFor(proxy)); failure != 0 {
 			if !wtBlocked || failure == 1 {
 				if i == 0 {
-					softSkipped = true
+					skip = cacheTargetSkip
 				}
 				continue
 			}
 		}
 		if s.exitWatch.Defer(wildcardTarget, idFor(proxy), now, smart.ProbeTimeout) {
 			if i == 0 {
-				softSkipped = true
+				skip = cacheExitSkip
 			}
 			continue
 		}
@@ -1088,15 +1126,15 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 	}
 	// a pinned candidate list is used as is, it is not padded from the rest
 	if weights == nil && len(selected) > 0 {
-		return selected, softSkipped
+		return selected, skip
 	}
 
 	if len(selected) >= len(all) {
-		return selected, softSkipped
+		return selected, skip
 	}
 
 	if len(selected) >= minCount && retry == nil {
-		return selected[:minCount], softSkipped
+		return selected[:minCount], skip
 	}
 
 	hasPriority := len(s.policyPriority) > 0
@@ -1254,7 +1292,7 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 			}
 		}
 	}
-	return selected, softSkipped
+	return selected, skip
 }
 
 // selectProxies returns the nodes to dial and whether the target is already pinned to
@@ -1304,11 +1342,18 @@ func (s *Smart) selectCandidates(metadata *C.Metadata, proxies []C.Proxy, tcpDia
 	proxies = s.downloadCandidates(metadata, proxies)
 	key := s.unwrapKey(metadata)
 	entry, expired := s.store.GetUnwrapEntry(s.Name(), s.configName, key)
+	var reason cacheReason
+	if len(entry.Proxies) == 0 {
+		reason = cacheMiss
+	} else if expired {
+		reason = cacheExpired
+	}
 	if len(entry.Proxies) > 0 {
 		// Retain the old slice for compare-and-swap, but never pin a new
 		// endpoint under an old display name.
 		if !lo.ContainsBy(proxies, func(p C.Proxy) bool { return p.Name() == entry.Proxies[0] && matchesWinner(p, entry.EndpointID) }) {
 			expired = true
+			reason = cacheChanged
 			entry.SelectedAt = time.Time{}
 			entry.EligibleHigher = nil
 		}
@@ -1320,6 +1365,7 @@ func (s *Smart) selectCandidates(metadata *C.Metadata, proxies []C.Proxy, tcpDia
 			priority.eligible = s.eligibleMembers(metadata, proxies, false)
 		}
 		if priority.reselect {
+			priority.cacheReason = reason
 			names, weights := s.rankedNames(metadata, false, proxies)
 			ranked, _ := s.filterProxies(metadata, wildcardTarget, names, weights, proxies, len(proxies), false, nil)
 			candidates := s.priorityCandidates(proxies, ranked, priority)
@@ -1351,7 +1397,7 @@ func (s *Smart) selectCandidates(metadata *C.Metadata, proxies []C.Proxy, tcpDia
 	if tcpDial && !pinned && !isUDP && s.suppressStats.Load() {
 		retry = s.floodRetries.lookup(s.floodKey(metadata))
 	}
-	filtered, softSkipped := s.filterProxies(metadata, wildcardTarget, resultNames, resultWeights, proxies, maxSelected, isUDP, retry)
+	filtered, skip := s.filterProxies(metadata, wildcardTarget, resultNames, resultWeights, proxies, maxSelected, isUDP, retry)
 	if retry != nil {
 		if s.prioritySortOnly {
 			filtered = retry.preferUntried(filtered)
@@ -1362,7 +1408,11 @@ func (s *Smart) selectCandidates(metadata *C.Metadata, proxies []C.Proxy, tcpDia
 			filtered = retry.prioritize(filtered, s.getPriorityFactor, maxSelected)
 		}
 	}
-	return filtered, pinned, pinned && softSkipped, entry.Proxies, priority
+	if pinned {
+		reason = skip
+	}
+	priority.cacheReason = reason
+	return filtered, pinned, pinned && skip != "", entry.Proxies, priority
 }
 
 func (s *Smart) freshCandidateNames(target string, isUDP bool) ([]string, []float64) {
@@ -1552,7 +1602,7 @@ func (s *Smart) recordSiteKey(metadata *C.Metadata, site string) {
 			return true
 		}
 		info := tracker.Info()
-		if info == nil || info.Metadata == nil || info.Metadata.WildcardTarget != site || smartMediaScope(info.Metadata) != smartMediaScope(metadata) {
+		if info == nil || info.Metadata == nil || info.Metadata.WildcardTarget != site || streamScope(info.Metadata) != streamScope(metadata) {
 			return true
 		}
 		target := info.Metadata.SmartTarget
@@ -2464,7 +2514,7 @@ func (s *Smart) closeSameConnection(metadata *C.Metadata, proxyName, target stri
 	if !force && s.preserveActiveConnections {
 		return
 	}
-	scope := smartMediaScope(metadata)
+	scope := streamScope(metadata)
 	statistic.DefaultManager.RangeSmartTarget(target, func(id string) bool {
 		if id == metadata.UUID {
 			return true
@@ -2473,7 +2523,7 @@ func (s *Smart) closeSameConnection(metadata *C.Metadata, proxyName, target stri
 		if tracker == nil {
 			return true
 		}
-		if !lo.Contains(tracker.Chains(), s.Name()) || smartMediaScope(tracker.Info().Metadata) != scope {
+		if !lo.Contains(tracker.Chains(), s.Name()) || streamScope(tracker.Info().Metadata) != scope {
 			return true
 		}
 		if force {

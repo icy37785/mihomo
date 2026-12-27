@@ -27,6 +27,8 @@ type streamStatus struct {
 	until, fastUntil, lastSlow     time.Time
 	replyUntil, bulkUntil          time.Time
 	penaltyFlow                    string
+	lastSevere                     time.Time
+	probation                      time.Duration
 	lastIssue, priorIssue          time.Time
 	recent                         [8]streamProof
 	next                           int
@@ -46,7 +48,7 @@ func (v *streamStatus) issue(start, now time.Time) {
 	if start.Before(v.lastIssue) {
 		return
 	}
-	v.hint = smart.MediaSample{}
+	v.hint = smart.MediaSample{At: now.UnixMilli()}
 	v.priorIssue, v.lastIssue = v.lastIssue, now
 }
 
@@ -102,13 +104,18 @@ func (v streamStatus) score(now time.Time) float64 {
 		freshness := math.Exp2(-math.Max(0, now.Sub(newest).Minutes()) / 15)
 		score = 2 + freshness*total/weight
 	}
+	// During readmission, a small reply cannot restore first choice.
+	// A completed transfer with sufficient capacity can.
+	if age := now.Sub(v.lastSevere); score <= 1 && age < v.probation && v.probation > 0 {
+		return -.5 * (1 - float64(age)/float64(v.probation))
+	}
 	return score
 }
 
 // An old flow cannot cancel another connection's newer penalty.
 func (v *streamStatus) live(action string, d *smartDelivery, now time.Time) bool {
 	switch action {
-	case "media_udp_silent", "media_slow", "media_limited":
+	case "media_udp_silent", "media_slow", "media_limited", "media_late":
 		if action == "media_limited" && v.avoided(now) {
 			return false
 		}
@@ -118,7 +125,14 @@ func (v *streamStatus) live(action string, d *smartDelivery, now time.Time) bool
 			if d.started.Before(v.lastIssue) || d.started.Before(v.lastSlow) && d.FlowID != v.penaltyFlow {
 				return false
 			}
-			v.hint = smart.MediaSample{}
+			v.hint = smart.MediaSample{At: now.UnixMilli(), Slow: action == "media_slow"}
+			if action == "media_slow" {
+				window := streamIssueWindow / 2
+				if now.Sub(v.lastSevere) < streamIssueWindow && d.started.After(v.lastSevere) {
+					window = streamIssueWindow
+				}
+				v.lastSevere, v.probation = now, window
+			}
 			v.lastSlow = now
 			v.bulkUntil, v.replyUntil = time.Time{}, time.Time{}
 		}
@@ -132,6 +146,8 @@ func (v *streamStatus) live(action string, d *smartDelivery, now time.Time) bool
 			return false
 		}
 		v.until = time.Time{}
+		v.probation = 0
+		v.hint = smart.MediaSample{}
 		// Keep the owner so a later drop on this same live flow can be detected.
 		if !v.unreliable(now) {
 			v.fastUntil = now.Add(5 * time.Minute)
@@ -146,8 +162,6 @@ func (v *streamStatus) live(action string, d *smartDelivery, now time.Time) bool
 	}
 	return true
 }
-
-func lateMediaReply(firstMS, down int64) bool { return firstMS >= 3000 && down < 256<<10 }
 
 func (s *Smart) streamResult(d *smartDelivery, now time.Time) bool {
 	if d.stream == "" && d.Network == "udp" && d.business != "" && d.EndpointID != "" {
@@ -174,14 +188,14 @@ func (s *Smart) streamResult(d *smartDelivery, now time.Time) bool {
 	}
 	proven := responded && d.Downloaded >= 1<<20 && rate > 0
 	// A late small reply is a temporary quality signal, not a transport fault.
-	slow := responded && (net == C.TCP && lateMediaReply(*d.FirstResponseMS, d.Downloaded) ||
+	slow := responded && (net == C.TCP && lateSmallReply(*d.FirstResponseMS, d.Downloaded) ||
 		d.SustainedRate > 0 && d.SustainedRate < streamSlowRate && d.Downloaded >= 1<<20)
 	weak := net == C.UDP && d.unanswered(now, 1200, 500*time.Millisecond)
 	if !slow && !weak && !failed && !proven && !(net == C.UDP && responded) {
 		return false
 	}
 	key := streamKey{d.stream, d.EndpointID, net}
-	accepted := false
+	var sample smart.MediaSample
 	s.streams().Compute(key, func(v streamStatus, _ bool) (streamStatus, bool) {
 		if weak {
 			failed = v.shortMiss(d, now)
@@ -189,7 +203,11 @@ func (s *Smart) streamResult(d *smartDelivery, now time.Time) bool {
 			v.issue(d.started, now)
 		} else if slow {
 			// Closing a flow already sampled live must not renew its cooldown.
-			slow = !d.started.Before(v.lastSlow) && v.live("media_slow", d, now)
+			action := "media_slow"
+			if d.Downloaded < 256<<10 {
+				action = "media_late"
+			}
+			slow = !d.started.Before(v.lastSlow) && v.live(action, d, now)
 		} else if !d.started.Before(v.lastIssue) && !d.started.Before(v.lastSlow) {
 			if net == C.UDP {
 				v.mediaReply(d.started, now)
@@ -209,17 +227,25 @@ func (s *Smart) streamResult(d *smartDelivery, now time.Time) bool {
 			if !proven {
 				return v, false
 			}
-			v.hint = smart.MediaSample{}
-			accepted = true
+			if !short && d.Downloaded >= 8<<20 && rate >= streamFastRate {
+				v.hint = smart.MediaSample{At: now.UnixMilli(), Rate: int64(rate)}
+				sample = v.hint
+			} else if v.hint.Rate > 0 {
+				v.hint = smart.MediaSample{}
+			}
 			v.recent[v.next] = streamProof{short: short, at: now, rate: rate, bytes: d.Downloaded, firstMS: *d.FirstResponseMS}
 			v.next = (v.next + 1) % len(v.recent)
 		}
+		if slow || failed {
+			if weak {
+				v.hint = smart.MediaSample{At: now.UnixMilli()}
+			}
+			sample = v.hint
+		}
 		return v, false
 	})
-	if failed || slow {
-		s.saveMedia(key, d.started, now, 0)
-	} else if accepted && !short && d.Downloaded >= 8<<20 && rate >= streamFastRate {
-		s.saveMedia(key, d.started, now, int64(rate))
+	if sample.At == now.UnixMilli() && sample.At > 0 {
+		s.saveMedia(key, d.started, sample)
 	}
 	return failed || slow
 }

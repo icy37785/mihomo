@@ -2,8 +2,10 @@ package outboundgroup
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -13,11 +15,37 @@ import (
 )
 
 type smartMemberIndex struct {
-	scopeOnce sync.Once
-	scope     string
-	all       []C.Proxy
-	byName    map[string]C.Proxy
-	ids       map[string]string
+	auditOnce      sync.Once
+	unique, poolID int
+	scopeOnce      sync.Once
+	scope          string
+	all            []C.Proxy
+	byName         map[string]C.Proxy
+	ids            map[string]string
+}
+
+// Identify the actual set of exits, independent of order, aliases and labels.
+// This truncated checksum is for diagnostics only, never cache validation.
+func (index *smartMemberIndex) poolAudit(m *C.Metadata, pool int) map[string]int {
+	index.auditOnce.Do(func() {
+		ids := make([]string, 0, len(index.ids))
+		for _, id := range index.ids {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		ids = slices.Compact(ids)
+		index.unique = len(ids)
+		h := sha256.New()
+		for _, id := range ids {
+			fmt.Fprintf(h, "%q;", id)
+		}
+		index.poolID = int(binary.BigEndian.Uint32(h.Sum(nil)) >> 1)
+	})
+	a := map[string]int{"members": len(index.all), "exits": index.unique, "pool_id": index.poolID, "pool": pool}
+	if streamScope(m) != "" {
+		a["video_cdn"] = 1
+	}
+	return a
 }
 
 func (s *Smart) indexMembers(all []C.Proxy) *smartMemberIndex {

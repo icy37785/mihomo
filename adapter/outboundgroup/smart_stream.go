@@ -2,29 +2,14 @@ package outboundgroup
 
 import (
 	"context"
-	"strings"
 	"time"
 
 	"github.com/metacubex/mihomo/common/lru"
+	"github.com/metacubex/mihomo/component/smart"
 	"github.com/metacubex/mihomo/component/smartexternal"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/tunnel/statistic"
 )
-
-// Scope video evidence by transport and CDN. The policy name also covers
-// connections for which the tunnel did not recover a hostname.
-func streamScope(m *C.Metadata) string {
-	if m.Type == C.INNER || m.DstPort != 443 {
-		return ""
-	}
-	if scope := smartMediaScope(m); scope != "" {
-		return scope
-	}
-	if strings.EqualFold(m.SmartBusiness, "YouTube") {
-		return "googlevideo.com"
-	}
-	return ""
-}
 
 type streamKey struct {
 	scope, id string
@@ -33,7 +18,7 @@ type streamKey struct {
 
 func (s *Smart) streams() *lru.LruCache[streamKey, streamStatus] {
 	s.streamOnce.Do(func() {
-		s.streamCache = lru.New(lru.WithSize[streamKey, streamStatus](2048), lru.WithAge[streamKey, streamStatus](int64(streamHintAge/time.Second)))
+		s.streamCache = lru.New(lru.WithSize[streamKey, streamStatus](2048), lru.WithAge[streamKey, streamStatus](int64(streamSlowHintAge/time.Second)))
 		s.restoreMedia(time.Now())
 	})
 	return s.streamCache
@@ -160,8 +145,8 @@ func (o *smartDownloadObserver) observeStream(info *statistic.TrackerInfo, now t
 		}
 	}
 	action := o.stream.observe(d.Network == "udp", now, up, down, rate, o.quality.start.IsZero(), o.quality.slowWindows)
-	if d.Network == "tcp" && o.download == 0 && down > 0 && lateMediaReply(d.first.Load()-1, down) {
-		action = "media_slow"
+	if d.Network == "tcp" && o.download == 0 && down > 0 && lateSmallReply(d.first.Load()-1, down) {
+		action = "media_late"
 		o.stream.penalized = true
 	}
 	if action == "" {
@@ -171,17 +156,26 @@ func (o *smartDownloadObserver) observeStream(info *statistic.TrackerInfo, now t
 	s := o.group
 	invalidated := false
 	accepted := false
+	var sample smart.MediaSample
 	s.streams().Compute(key, func(v streamStatus, _ bool) (streamStatus, bool) {
+		previous := v.hint
 		accepted = v.live(action, d, now)
+		sample = v.hint
+		if action == "media_recovered" {
+			sample = previous
+		}
 		return v, false
 	})
 	if !accepted {
 		return
 	}
-	if action == "media_limited" || action == "media_slow" || action == "media_udp_silent" {
-		s.saveMedia(key, d.started, now, 0)
+	invalidate := action == "media_udp_silent" || action == "media_slow" || action == "media_late"
+	if action == "media_limited" || invalidate {
+		s.saveMedia(key, d.started, sample)
+	} else if action == "media_recovered" && sample.At > 0 {
+		s.saveMedia(key, time.UnixMilli(sample.At), smart.MediaSample{})
 	}
-	if (action == "media_udp_silent" || action == "media_slow") && len(d.winner) > 0 {
+	if invalidate && len(d.winner) > 0 {
 		invalidated = s.store.InvalidateUnwrapResult(s.Name(), s.configName, d.cacheKey, d.winner)
 	}
 	if statistic.SmartTrafficObservationEnabled() {
@@ -199,6 +193,7 @@ func (s *Smart) streamCandidates(m *C.Metadata, all, pool []C.Proxy, now time.Ti
 	}
 	ids := s.routes(all).ids
 	var kept []C.Proxy
+	var deferred map[string]bool
 	for i, p := range pool {
 		v, _ := s.streams().Get(streamKey{scope, ids[p.Name()], m.NetWork})
 		if v.avoided(now) || m.NetWork == C.UDP && now.Before(v.pendingUntil) && v.score(now) == 0 {
@@ -206,30 +201,74 @@ func (s *Smart) streamCandidates(m *C.Metadata, all, pool []C.Proxy, now time.Ti
 				kept = make([]C.Proxy, i, len(pool))
 				copy(kept, pool[:i])
 			}
-		} else if kept != nil {
+			continue
+		}
+		if kept != nil {
 			kept = append(kept, p)
 		}
+		if m.NetWork == C.TCP && m.SmartAttempt <= 1 && s.adaptive == nil && len(s.policyPriority) == 0 && v.deferRace(now) {
+			if deferred == nil {
+				deferred = make(map[string]bool)
+			}
+			deferred[p.Name()] = true
+		}
 	}
-	if len(kept) == 0 || len(s.eligibleMembers(m, kept, m.NetWork == C.UDP)) == 0 {
+	if kept == nil {
+		kept = pool
+	} else if len(kept) == 0 || len(s.eligibleMembers(m, kept, m.NetWork == C.UDP)) == 0 {
 		return pool
 	}
+	// Filter before selecting a winner so eager and lazy races share one pool.
+	// Never sacrifice the last distinct backup or a tunnel retry.
+	if len(deferred) > 0 {
+		ready := (deliveryPlan{deferred: deferred}).candidates(kept)
+		first := ""
+		for _, p := range s.eligibleMembers(m, s.downloadCandidates(m, ready), false) {
+			if s.businessHealth().delayed(all, p, now) {
+				continue
+			}
+			id := ids[p.Name()]
+			if first != "" && id != first {
+				return ready
+			}
+			first = id
+		}
+	}
 	return kept
+}
+
+// Only a confirmed recent slowdown can carry probation across restart.
+// Older or ambiguous hints still rank backups but cannot empty a race.
+func (v streamStatus) deferRace(now time.Time) bool {
+	if score := v.score(now); score != 0 {
+		return score < 0
+	}
+	age := now.Sub(time.UnixMilli(v.hint.At))
+	return v.hint.Slow && age >= 0 && age < streamIssueWindow/2
+}
+
+// A restored hint affects both first choice and race admission, but
+// cannot grant a transport timeout, a head start or a hard cooldown.
+func (v streamStatus) rank(now time.Time) float64 {
+	score := v.score(now)
+	if score == 0 && v.hint.At > 0 {
+		age := now.Sub(time.UnixMilli(v.hint.At))
+		ttl := mediaHintAge(v.hint)
+		if age >= 0 && age < ttl {
+			if v.hint.Rate == 0 {
+				return -.1 * (1 - float64(age)/float64(ttl))
+			}
+			return .4 * (1 - float64(age)/float64(ttl))
+		}
+	}
+	return score
 }
 
 // Borrow a recent completed UDP transfer only for ordering a TCP trial.
 // Dial deadlines, rewards and failure history remain transport-specific.
 func (s *Smart) streamRank(key streamKey, now time.Time) (score float64, borrowed bool) {
 	v, _ := s.streams().Get(key)
-	score = v.score(now)
-	if score == 0 && v.hint.At > 0 {
-		age := now.Sub(time.UnixMilli(v.hint.At))
-		if age >= 0 && age < streamHintAge {
-			if v.hint.Rate == 0 {
-				return -.1 * (1 - float64(age)/float64(streamHintAge)), false
-			}
-			return .4 * (1 - float64(age)/float64(streamHintAge)), false
-		}
-	}
+	score = v.rank(now)
 	if score != 0 || key.network != C.TCP || now.Sub(v.lastSlow) < 15*time.Minute {
 		return
 	}
@@ -270,6 +309,14 @@ func (s *Smart) preferStreamAudited(m *C.Metadata, pool, selected []C.Proxy, pin
 	}
 	native := score(selected[0])
 	best := native
+	// Weak history alone cannot replace the native path with an untested
+	// subscription entry. Require evidence of a better alternative.
+	if native < 0 {
+		v, _ := s.streams().Get(streamKey{scope, ids[selected[0].Name()], m.NetWork})
+		if !v.deferRace(now) && !v.hint.Slow {
+			best = 0
+		}
+	}
 	var winner C.Proxy
 	tier := s.getPriorityFactor(selected[0].Name())
 	var eligible map[string]C.Proxy
@@ -287,7 +334,9 @@ func (s *Smart) preferStreamAudited(m *C.Metadata, pool, selected []C.Proxy, pin
 		name := p.Name()
 		reason := ""
 		switch {
-		case value < 0:
+		// -1 is a hard failure. Soft penalties can outrank a worse
+		// native pick when no neutral or proven path is available.
+		case value <= -1:
 			reason = "recent_failure"
 		case value <= best:
 			reason = "lower_or_equal_score"
