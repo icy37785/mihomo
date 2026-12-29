@@ -372,7 +372,11 @@ func (s *Smart) dialSmartTCP(ctx context.Context, metadata *C.Metadata, initial 
 			pinned = false
 		}
 	}
-	if ordinary && !keepPin && len(pool) > 1 && canSpreadDelivery(metadata) && s.selected.Load() == "" {
+	if plan.trial {
+		// Give the trial one slot with lazy fallback, preserving the cache.
+		proxies, keepPin = []C.Proxy{plan.preferred}, true
+	}
+	if ordinary && (!keepPin || temporary || plan.trial) && len(pool) > 1 && canSpreadDelivery(metadata) && s.selected.Load() == "" {
 		pending, spread, prior = s.reserveDelivery(ctx, metadata, members, pool, proxies[0])
 		defer func() { pending.release() }()
 		if spread != nil {
@@ -414,7 +418,7 @@ func (s *Smart) dialSmartTCP(ctx context.Context, metadata *C.Metadata, initial 
 				choice.audit["delivery_bypass"] = 1
 			}
 		}
-		if temporary && plan.preferred != nil {
+		if temporary && plan.preferred != nil && !plan.trial {
 			choice.audit["delivery_replacement"] = 1
 		}
 		if prior > 0 {
@@ -436,7 +440,11 @@ func (s *Smart) dialSmartTCP(ctx context.Context, metadata *C.Metadata, initial 
 			choice.audit["delivery_deferred"] = n
 		}
 		if plan.preferred != nil {
-			choice.audit["reliability_promoted"] = 1
+			if plan.trial {
+				choice.audit["delivery_head_trial"] = 1
+			} else {
+				choice.audit["reliability_promoted"] = 1
+			}
 			choice.audit["native_replies"] = plan.native.replies
 			choice.audit["native_cost_ms"] = int(plan.native.cost)
 			choice.audit["native_slow_pct"] = int(plan.native.slowRate * 100)
@@ -466,7 +474,7 @@ func (s *Smart) dialSmartTCP(ctx context.Context, metadata *C.Metadata, initial 
 			proxies = choice.withoutPreferred(proxies)
 		}
 		// A soft skip protects the stored winner, not the replacement dial.
-		serial := spread != nil || pinned && !keepPin
+		serial := spread != nil || plan.trial || pinned && !keepPin
 		stages := s.tcpDialStages(ctx, metadata, proxies, serial, priority.reselect)
 		if (choice.proxy != nil || s.fallback != nil || s.isBackup(ctx)) && len(proxies) == 1 && len(stages) > 1 {
 			stages = stages[:1]
@@ -539,6 +547,10 @@ func (s *Smart) dialSmartTCP(ctx context.Context, metadata *C.Metadata, initial 
 
 	if choice.audit != nil {
 		choice.audit["attempted"] = len(outcome.attempted)
+		if outcome.err == nil && !outcome.dialStart.IsZero() && !choice.started.IsZero() {
+			choice.audit["winner_start_ms"] = int(outcome.dialStart.Sub(choice.started).Milliseconds())
+			choice.audit["winner_dial_ms"] = int(outcome.elapsed)
+		}
 	}
 	if outcome.err == nil {
 		if err := ctx.Err(); err != nil {
@@ -899,7 +911,7 @@ func (s *Smart) wrapTCPConn(c C.Conn, proxy C.Proxy, metadata *C.Metadata, conne
 
 	if delivery != nil {
 		delivery.TCPDialMS = connectTime
-		delivery.stream = streamScope(metadata)
+		delivery.initMedia(metadata)
 		delivery.hop = smartHop(proxy)
 		delivery.business = businessScope(metadata)
 		delivery.winner = winner
@@ -949,7 +961,7 @@ func (s *Smart) wrapPacketConn(pc C.PacketConn, proxy C.Proxy, metadata *C.Metad
 
 	var flowID string
 	if delivery != nil {
-		delivery.stream = streamScope(metadata)
+		delivery.initMedia(metadata)
 		if s.adaptive == nil {
 			delivery.business = businessScope(metadata)
 		}

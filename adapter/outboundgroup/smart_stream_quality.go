@@ -9,11 +9,13 @@ import (
 )
 
 const (
-	streamMemory      = 45 * time.Minute
-	streamIssueWindow = 30 * time.Minute
-	streamFastRate    = 1 << 20
-	streamLowRate     = 512 << 10
-	streamSlowRate    = 192 << 10
+	streamUDPWeakBytes = 128 << 10
+	streamUDPWeakLife  = 2 * time.Second
+	streamMemory       = 45 * time.Minute
+	streamIssueWindow  = 30 * time.Minute
+	streamFastRate     = 1 << 20
+	streamLowRate      = 512 << 10
+	streamSlowRate     = 192 << 10
 )
 
 // A live speed signal is provisional. Only distinct completed transfers
@@ -190,7 +192,7 @@ func (s *Smart) streamResult(d *smartDelivery, now time.Time) bool {
 	// A late small reply is a temporary quality signal, not a transport fault.
 	slow := responded && (net == C.TCP && lateSmallReply(*d.FirstResponseMS, d.Downloaded) ||
 		d.SustainedRate > 0 && d.SustainedRate < streamSlowRate && d.Downloaded >= 1<<20)
-	weak := net == C.UDP && d.unanswered(now, 1200, 500*time.Millisecond)
+	weak := net == C.UDP && (d.unanswered(now, 1200, 500*time.Millisecond) || weakUDPReply(d))
 	if !slow && !weak && !failed && !proven && !(net == C.UDP && responded) {
 		return false
 	}
@@ -250,24 +252,28 @@ func (s *Smart) streamResult(d *smartDelivery, now time.Time) bool {
 	return failed || slow
 }
 
-// Two independent, written but unanswered UDP associations qualify as
-// weak evidence only. A single cancellation or idle socket has no effect.
 func (v *streamStatus) shortMiss(d *smartDelivery, now time.Time) bool {
-	if d.started.Before(v.lastIssue) || d.started.Before(v.lastMiss) || d.started.Before(v.lastReply) || v.avoided(now) {
-		return false
-	}
-	repeat := !v.lastMiss.IsZero() && now.Sub(v.lastMiss) < 90*time.Second
-	v.lastMiss = now
 	prefix := "media_udp_short_"
 	if d.stream == "" {
 		prefix = "udp_"
+	} else if weakUDPReply(d) {
+		prefix = "media_udp_weak_"
 	}
-	d.HealthAction = prefix + "miss"
+	d.HealthAction = v.missAction(d, now, prefix)
+	return d.HealthAction == prefix+"avoid"
+}
+
+func (v *streamStatus) missAction(d *smartDelivery, now time.Time, prefix string) string {
+	if d.started.Before(v.lastIssue) || d.started.Before(v.lastMiss) || d.started.Before(v.lastReply) || v.avoided(now) {
+		return ""
+	}
+	repeat := !v.lastMiss.IsZero() && now.Sub(v.lastMiss) < 90*time.Second
+	v.lastMiss = now
 	if repeat {
 		v.missUntil = now.Add(45 * time.Second)
-		d.HealthAction = prefix + "avoid"
+		return prefix + "avoid"
 	}
-	return repeat
+	return prefix + "miss"
 }
 
 // Keep a recent large delivery above a small reply for backup selection,
@@ -304,6 +310,25 @@ func (v *streamStatus) confirmReply(start, now time.Time) bool {
 	v.lastReply = now
 	v.lastMiss, v.missUntil = time.Time{}, time.Time{}
 	return true
+}
+
+// A media UDP response with only handshake-sized data is not sustained delivery.
+// Require a completed, independent weak response before avoiding an exit.
+func weakUDPReply(d *smartDelivery) bool {
+	if d == nil || d.stream == "" || d.Network != "udp" {
+		return false
+	}
+	// UDP association teardown may be reported as unobserved when the
+	// callback never sees a qualifying first read. A small, long-lived
+	// media transfer is still weak video evidence in that state.
+	if d.Outcome != "unobserved" && (d.Outcome != "response" || d.FirstResponseMS == nil) {
+		return false
+	}
+	return weakPayload(d.Uploaded, d.Downloaded, time.Duration(d.LifetimeMS)*time.Millisecond)
+}
+
+func weakPayload(up, down int64, age time.Duration) bool {
+	return down > 0 && down < streamUDPWeakBytes && age >= streamUDPWeakLife && up >= 2400
 }
 
 // Plain UDP has no throughput target. Require two independent unanswered

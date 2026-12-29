@@ -141,7 +141,7 @@ func (e deliveryEstimate) relativeTo(native deliveryEstimate, cold bool) bool {
 }
 
 type deliveryPlan struct {
-	relative            bool
+	relative, trial     bool
 	reason              string
 	native, replacement deliveryEstimate
 	probation, cold     bool
@@ -228,6 +228,9 @@ func (s *Smart) planDelivery(ctx context.Context, m *C.Metadata, members, pool [
 		score deliveryEstimate
 		bulk  bool
 	}
+	// A trial may borrow one head start, never a cache entry. Keep
+	// downloads, retries, media and configured fallback pools out of it.
+	trial := interactive && native.stalling() && !bulk && s.adaptive == nil && s.fallback == nil && s.selected.Load() == "" && now.Sub(state.reserveTrial) >= deliveryTrialInterval
 	var candidates []candidate
 	var probation bool
 	h.mu.Lock()
@@ -246,12 +249,14 @@ func (s *Smart) planDelivery(ctx context.Context, m *C.Metadata, members, pool [
 			probation = true
 			continue
 		}
-		if known || proven {
+		if known || proven || trial {
 			candidates = append(candidates, candidate{p, v.history.estimate(now), proven})
 		}
 	}
 	h.mu.Unlock()
 	best := native
+	var probe candidate
+	var delay uint16
 	var sameTier, measured, filtered, cooling bool
 	var eligible map[string]C.Proxy
 	for _, c := range candidates {
@@ -265,7 +270,11 @@ func (s *Smart) planDelivery(ctx context.Context, m *C.Metadata, members, pool [
 		download := c.bulk && (score.samples < 16 || score.risk < .02)
 		strong := native.prefers(score) || download || compare && score.reliable() && (plan.probation || plan.cold || score.cost < native.cost)
 		relative := !strong
-		if relative && (!compare || bulk || !score.relativeTo(native, plan.cold) || smartHop(first) != "" && smartHop(first) == smartHop(p)) {
+		if relative && smartHop(first) != "" && smartHop(first) == smartHop(p) {
+			continue
+		}
+		unproven := relative && (!compare || bulk || !score.relativeTo(native, plan.cold))
+		if unproven && (!trial || !score.trialEligible()) {
 			continue
 		}
 		if eligible == nil {
@@ -279,6 +288,17 @@ func (s *Smart) planDelivery(ctx context.Context, m *C.Metadata, members, pool [
 			cooling = true
 			continue
 		}
+		if unproven {
+			// Prefer a few clean business replies over probe latency alone.
+			ms := p.LastDelayForTestUrl(s.testUrl)
+			if ms == 0 {
+				ms = 65535
+			}
+			if probe.proxy == nil || score.replies > probe.score.replies || score.replies == probe.score.replies && ms < delay {
+				probe, delay = c, ms
+			}
+			continue
+		}
 		better := score.risk < best.risk || score.risk == best.risk && score.replies >= 6 && (best.replies < 6 || score.cost < best.cost)
 		if plan.preferred != nil && plan.relative != relative {
 			better = strong
@@ -287,6 +307,9 @@ func (s *Smart) planDelivery(ctx context.Context, m *C.Metadata, members, pool [
 			plan.relative = relative
 			plan.preferred, best = p, score
 		}
+	}
+	if plan.preferred == nil && probe.proxy != nil && h.claimTrial(deliveryKey{id: current, service: scope}, routeID(probe.proxy), now, true) {
+		plan.trial, plan.preferred, best = true, probe.proxy, probe.score
 	}
 	plan.replacement = best
 	if plan.preferred == nil {
@@ -307,7 +330,7 @@ func (s *Smart) planDelivery(ctx context.Context, m *C.Metadata, members, pool [
 	}
 	// Defer impaired paths for the first round only. A tunnel retry can still
 	// reach them when the measured replacement itself becomes unavailable.
-	if m.SmartAttempt > 1 {
+	if m.SmartAttempt > 1 || plan.trial {
 		return
 	}
 	deferRoute := func(p C.Proxy) {
@@ -456,7 +479,14 @@ func (s *Smart) reserveDelivery(ctx context.Context, m *C.Metadata, members, poo
 	}
 	prior := h.pending[key]
 	h.pending[key]++
-	check := prior >= pendingThreshold && h.delivery != nil
+	threshold := pendingThreshold
+	if prior > 0 && h.delivery != nil {
+		v, _ := h.delivery.Get(key)
+		if v.history.estimate(time.Now()).stalling() {
+			threshold = 1
+		}
+	}
+	check := prior >= threshold && h.delivery != nil
 	h.mu.Unlock()
 	if !check {
 		return ticket, nil, prior
@@ -489,7 +519,7 @@ func (s *Smart) reserveDelivery(ctx context.Context, m *C.Metadata, members, poo
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	load := h.pending[key] - 1
-	if load < pendingThreshold {
+	if load < threshold {
 		return ticket, nil, prior
 	}
 	primary, _ := h.delivery.Get(key)

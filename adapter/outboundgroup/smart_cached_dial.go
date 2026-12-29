@@ -361,7 +361,7 @@ func (s *Smart) rotateReserve(ctx context.Context, m *C.Metadata, members []C.Pr
 	}
 	state, _ := h.delivery.Get(key)
 	baseline := state.history.estimate(now)
-	due := baseline.degraded() && now.Sub(state.reserveTrial) >= 30*time.Second
+	due := baseline.degraded() && now.Sub(state.reserveTrial) >= deliveryTrialInterval
 	for _, id := range backupIDs {
 		v, _ := h.delivery.Get(deliveryKey{id: id, service: key.service})
 		e := v.history.estimate(now)
@@ -379,23 +379,39 @@ func (s *Smart) rotateReserve(ctx context.Context, m *C.Metadata, members []C.Pr
 		if s.getPriorityFactor(p.Name()) != tier || hop != "" && hop == smartHop(p) || s.sharedFailedHop(ctx, p) || h.delayed(members, p, now) {
 			continue
 		}
-		peer := deliveryKey{id: routeID(p), service: key.service}
-		h.mu.Lock()
-		current, ok := h.delivery.Get(key)
-		if !ok || now.Sub(current.reserveTrial) < 30*time.Second {
-			h.mu.Unlock()
-			return false
-		}
-		v, _ := h.delivery.Get(peer)
-		e := v.history.estimate(now)
-		if e.samples < 3 && e.loss == 0 && e.slowRate == 0 && !v.quality.onProbation(now) {
-			current.reserveTrial = now
-			h.delivery.Set(key, current)
-			h.mu.Unlock()
+		if h.claimTrial(key, routeID(p), now, false) {
 			list[1], list[i] = list[i], list[1]
 			return true
 		}
-		h.mu.Unlock()
 	}
 	return false
+}
+
+const deliveryTrialInterval = 30 * time.Second
+
+func (e deliveryEstimate) trialEligible() bool {
+	return e.replies < 6 && e.loss == 0 && e.slowRate == 0 && e.cost < 900
+}
+
+// Both the reserve rotation and a temporary first dial spend the same
+// service/exit budget. Recheck after provider checks outside the lock.
+func (h *smartDialHealth) claimTrial(key deliveryKey, peer string, now time.Time, primary bool) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	current, ok := h.delivery.Get(key)
+	if !ok || peer == key.id || now.Sub(current.reserveTrial) < deliveryTrialInterval {
+		return false
+	}
+	base := current.history.estimate(now)
+	if !base.degraded() || primary && !base.stalling() {
+		return false
+	}
+	k := deliveryKey{id: peer, service: key.service}
+	v, _ := h.delivery.Get(k)
+	if h.pending[k] > 0 || v.quality.onProbation(now) || !v.history.estimate(now).trialEligible() {
+		return false
+	}
+	current.reserveTrial = now
+	h.delivery.Set(key, current)
+	return true
 }

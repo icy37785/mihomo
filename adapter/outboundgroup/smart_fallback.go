@@ -98,6 +98,7 @@ func (s *Smart) isBackup(ctx context.Context) bool {
 
 // Keep the provider snapshot for winner validation and filter only this request's candidates.
 func (s *Smart) dialMembers(ctx context.Context, m *C.Metadata, touch, udp bool) ([]C.Proxy, []C.Proxy) {
+	s.streams() // Restore learned roles before the first candidate lookup.
 	b, _ := ctx.Value(smartBackupKey{}).(*smartBackup)
 	backup := s.isBackup(ctx)
 	if s.adaptive == nil && (s.selected.Load() != "" || (!backup && s.fallback == nil)) {

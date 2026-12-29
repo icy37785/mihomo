@@ -438,3 +438,81 @@ func TestDeliveryReserveTrialBounded(t *testing.T) {
 	requireDeliveryPaths(t, []C.Proxy{b, d}, choose())
 	requireDeliveryPaths(t, []C.Proxy{b, c}, choose())
 }
+
+func TestDeliveryDegradedNativeWithoutHistory(t *testing.T) {
+	a, b := contractEchoProxy(t, "degraded"), contractEchoProxy(t, "fresh")
+	all := []C.Proxy{a, b}
+	s := newTCPContractGroup(t, all...)
+	m := fallbackMetadata()
+	m.SmartBusiness = "AI"
+	now := time.Now()
+	ms := int64(1350)
+	for i := 0; i < 8; i++ {
+		at := now.Add(time.Duration(i-8) * 3 * time.Second)
+		d := smartDelivery{Network: "tcp", business: "AI", EndpointID: routeID(a), started: at, Outcome: "response", FirstResponseMS: &ms, RequestID: fmt.Sprint(i)}
+		s.businessHealth().deliveryResult(&d, at.Add(2*time.Second))
+	}
+	m.SmartAttempt = 2
+	require.Nil(t, s.planDelivery(t.Context(), m, all, all, a, true).preferred)
+	m.SmartAttempt = 1
+	m.Host = "r1.googlevideo.com"
+	require.Nil(t, s.planDelivery(t.Context(), m, all, all, a, true).preferred)
+	m.Host = "backup.example.com"
+	ctx := t.Context()
+	results := make(chan deliveryPlan, 16)
+	for i := 0; i < cap(results); i++ {
+		go func() { results <- s.planDelivery(ctx, m.Clone(), all, all, a, true) }()
+	}
+	trials := 0
+	for i := 0; i < cap(results); i++ {
+		plan := <-results
+		if plan.preferred != nil {
+			require.True(t, plan.trial)
+			require.Equal(t, b.Name(), plan.preferred.Name())
+			trials++
+		}
+	}
+	require.Equal(t, 1, trials)
+	// Once there are three clean replies, an overlapping request can
+	// offload without spending another trial or waiting for eight peers.
+	ms = 180
+	for i := 0; i < 3; i++ {
+		d := smartDelivery{Network: "tcp", business: "AI", EndpointID: routeID(b), started: now, Outcome: "response", FirstResponseMS: &ms}
+		s.businessHealth().deliveryResult(&d, now)
+	}
+	first, peer, _ := s.reserveDelivery(ctx, m, all, all, a)
+	defer first.release()
+	require.Nil(t, peer)
+	second, peer, _ := s.reserveDelivery(ctx, m, all, all, a)
+	defer second.release()
+	require.NotNil(t, peer)
+	require.Equal(t, b.Name(), peer.Name())
+}
+
+func TestDeliveryTrialTemporaryDial(t *testing.T) {
+	cached := contractEchoProxy(t, "cached")
+	a := adaptiveExit{contractEchoProxy(t, "degraded"), "a", "via", 12}
+	shared := adaptiveExit{contractEchoProxy(t, "shared"), "shared", "via", 8}
+	b := adaptiveExit{contractEchoProxy(t, "fresh"), "b", "other", 120}
+	all := []C.Proxy{cached, a, shared, b}
+	s := newTCPContractGroup(t, all...)
+	m := fallbackMetadata()
+	m.SmartBusiness = "AI"
+	m.SmartAttempt = 1
+	key := s.unwrapKey(m)
+	s.store.StoreUnwrapResult(s.Name(), s.configName, key, all[:2])
+	s.store.UpdateHostStatus(s.Name(), s.configName, m.SmartTarget, m, cached.Name(), 1, 5, true, true, 1, time.Minute)
+	now := time.Now()
+	ms := int64(1350)
+	for i := 0; i < 4; i++ {
+		at := now.Add(time.Duration(i-4) * 3 * time.Second)
+		d := smartDelivery{Network: "tcp", business: "AI", EndpointID: routeID(a), started: at, Outcome: "response", FirstResponseMS: &ms, RequestID: fmt.Sprint(i)}
+		s.businessHealth().deliveryResult(&d, at.Add(2*time.Second))
+	}
+	conn, err := s.DialContext(t.Context(), m)
+	require.NoError(t, err)
+	requireTCPContractPayload(t, conn, b.Name())
+	current, _ := s.store.GetUnwrapResult(s.Name(), s.configName, key)
+	require.Equal(t, []string{"cached", "degraded"}, current)
+	require.Nil(t, s.planDelivery(t.Context(), m, all, all[1:], a, false).preferred)
+}

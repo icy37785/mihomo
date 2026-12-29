@@ -309,10 +309,11 @@ func selectRecoveryCohort(all []C.Proxy, cursors *[maxSelected]int) []C.Proxy {
 }
 
 type smartRecoveryDial struct {
-	proxy   C.Proxy
-	conn    C.Conn
-	elapsed int64
-	err     error
+	dialStart time.Time
+	proxy     C.Proxy
+	conn      C.Conn
+	elapsed   int64
+	err       error
 }
 
 func (s *Smart) dialWhileRecovering(ctx context.Context, metadata *C.Metadata, primary C.Proxy, start time.Time, batch *smartRecoveryBatch) (smartRecoveryDial, C.Proxy, error) {
@@ -321,9 +322,10 @@ func (s *Smart) dialWhileRecovering(ctx context.Context, metadata *C.Metadata, p
 	results := make(chan smartRecoveryDial)
 	launch := func(p C.Proxy, target *C.Metadata) {
 		go func() {
-			conn, elapsed, err := s.singleDialContext(child, p, target, time.Now())
+			startDial := time.Now()
+			conn, elapsed, err := s.singleDialContext(child, p, target, startDial)
 			select {
-			case results <- smartRecoveryDial{p, conn, elapsed, err}:
+			case results <- smartRecoveryDial{proxy: p, conn: conn, elapsed: elapsed, err: err, dialStart: startDial}:
 			case <-child.Done():
 				if conn != nil {
 					_ = conn.Close()

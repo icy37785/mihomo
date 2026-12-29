@@ -6,7 +6,6 @@ import (
 	"errors"
 	"net"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -132,6 +131,7 @@ type smartDownloadEvent struct {
 	SourceIP      string    `json:"source_ip,omitempty"`
 	AddressFamily string    `json:"address_family"`
 	Network       string    `json:"network"`
+	MediaDomain   string    `json:"media_domain,omitempty"`
 	Uploaded      int64     `json:"uploaded_bytes"`
 	Downloaded    int64     `json:"downloaded_bytes"`
 	Duration      string    `json:"duration"`
@@ -202,6 +202,12 @@ func (o *smartDownloadObserver) observe(tracker statistic.Tracker, now time.Time
 	host, source, family := smartexternal.TrafficScope(info.Metadata)
 	event := smartDownloadEvent{SchemaVersion: 1, At: now, FlowID: tracker.ID(), Group: o.group.Name(), Node: o.proxy.Name(),
 		Destination: host, SourceIP: source, AddressFamily: family, Network: info.Metadata.NetWork.String(),
+		MediaDomain: func() string {
+			if o.delivery != nil {
+				return o.delivery.stream
+			}
+			return ""
+		}(),
 		Uploaded: up, Downloaded: down, Duration: now.Sub(info.Start).String()}
 	var window *smartDownloadEvent
 	if now.Sub(o.reportAt) >= smartDownloadReport {
@@ -251,27 +257,6 @@ type smartDownloadKey struct {
 	proxy        string
 }
 
-func smartMediaDomain(host string) string {
-	switch {
-	case host == "googlevideo.com" || strings.HasSuffix(host, ".googlevideo.com"):
-		return "googlevideo.com"
-	case host == "hls.ttvnw.net" || strings.HasSuffix(host, ".hls.ttvnw.net"):
-		return "hls.ttvnw.net"
-	}
-	return ""
-}
-
-func streamScope(m *C.Metadata) string {
-	if m.Type == C.INNER || m.DstPort != 443 {
-		return ""
-	}
-	host := m.ObservationHost
-	if host == "" {
-		host = m.RuleHost()
-	}
-	return smartMediaDomain(strings.ToLower(strings.TrimSuffix(host, ".")))
-}
-
 func (s *Smart) downloadCooling(m *C.Metadata, node string) bool {
 	if s.downloadCooldown == nil || m.NetWork != C.TCP || m.Type == C.INNER {
 		return false
@@ -286,7 +271,7 @@ func (s *Smart) downloadCandidates(metadata *C.Metadata, members []C.Proxy) []C.
 		return members
 	}
 	host, _, family := smartexternal.TrafficScope(metadata)
-	if smartMediaDomain(host) == "" {
+	if streamScope(metadata) == "" {
 		return members
 	}
 	idFor := s.memberIDs(members)
@@ -316,7 +301,7 @@ func newSmartDownloadCooldown() *lru.LruCache[smartDownloadKey, struct{}] {
 func (s *Smart) handleDownloadDegradation(tracker statistic.Tracker, proxy C.Proxy, winner []string, host, source, family string, now time.Time) {
 	info := tracker.Info()
 	m := info.Metadata
-	if m.NetWork != C.TCP || smartMediaDomain(host) == "" || s.selected.Load() != "" || s.ctx.Err() != nil {
+	if m.NetWork != C.TCP || streamScope(m) == "" || s.selected.Load() != "" || s.ctx.Err() != nil {
 		return
 	}
 	identity := smartexternal.Default.Identity()

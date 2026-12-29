@@ -68,3 +68,22 @@ class RollupTest(unittest.TestCase):
         for flag in flags + ("late_shared",):
             self.assertEqual(counts[flag], 1)
         self.assertNotIn("private", str(rows))
+
+    def test_winner_timing(self):
+        rows = []
+        self.info = lambda line: rows.append(json.loads(line))
+        stats = Rollup(self)
+        for endpoint, start in (("a", 0), ("b", 860)):
+            stats.record(dict(time="2026-12-28T05:00:00", event="smart_route_selected",
+                              flow_id=endpoint, chains=["private", "AI"], network="tcp",
+                              preferred_endpoint_id="a", delivered_endpoint_id=endpoint,
+                              candidate_audit=dict(pool_id=1, members=2, exits=2,
+                                                   winner_start_ms=start, winner_dial_ms=80,
+                                                   delivery_head_trial=1)))
+        stats.flush()
+        counts = rows[0]["counts"]
+        self.assertEqual(counts["delivery_head_trial"], 2)
+        self.assertEqual(counts["alternate_start_ms"], 860)
+        self.assertEqual(counts["alternate_dial_ms"], 80)
+        self.assertEqual(counts["primary_start_ms"], 0)
+        self.assertEqual(counts["primary_timed"], 1)

@@ -45,11 +45,13 @@ type smartDelivery struct {
 	Uploaded           int64  `json:"uploaded_bytes,omitempty"`
 	Downloaded         int64  `json:"downloaded_bytes,omitempty"`
 	LifetimeMS         int64  `json:"lifetime_ms,omitempty"`
+	MediaDomain        string `json:"media_domain,omitempty"`
 	lateObserved       bool
 	pending            *pendingDelivery
 	confirmUDP         func(time.Time)
 	udpDialMS          int64
 	stream             string
+	mediaHost          string
 	business, cacheKey string
 	winner             []string
 	RequestID          string `json:"request_id,omitempty"`
@@ -232,6 +234,8 @@ func (d *smartDelivery) establishedTransfer() bool {
 func (d *smartDelivery) report(s *Smart, m *C.Metadata) {
 	d.pending.release()
 	now := time.Now()
+	d.observeRole(now, d.Uploaded, d.Downloaded, d.SustainedRate > 0, d.Outcome == "response" || d.Outcome == "response_then_error")
+	d.observeWeakRole(now)
 	if !d.started.IsZero() && (d.Outcome == "transport_error" || d.Outcome == "handshake_error" || d.Outcome == "no_response") {
 		d.FeedbackDelayMS = now.Sub(d.started).Milliseconds()
 	}

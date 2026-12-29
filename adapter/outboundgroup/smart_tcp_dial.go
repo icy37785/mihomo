@@ -264,9 +264,10 @@ func (s *Smart) raceTCPDial(ctx context.Context, metadata *C.Metadata, members, 
 			}
 			pending++
 			go func() {
-				conn, elapsed, err := s.singleDialContext(child, p, target, time.Now())
+				startDial := time.Now()
+				conn, elapsed, err := s.singleDialContext(child, p, target, startDial)
 				select {
-				case results <- smartRecoveryDial{proxy: p, conn: conn, elapsed: elapsed, err: err}:
+				case results <- smartRecoveryDial{proxy: p, conn: conn, elapsed: elapsed, err: err, dialStart: startDial}:
 				case <-child.Done():
 					if conn != nil {
 						_ = conn.Close()

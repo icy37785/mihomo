@@ -42,13 +42,19 @@ class Rollup:
             for flag in ("reliability_promoted", "delivery_cold", "delivery_stalls", "delivery_probation",
                          "cache_miss", "cache_expired", "cache_changed", "cache_target_skip",
                          "cache_exit_skip", "delivery_replacement", "delivery_spread",
-                         "delivery_relative", "delivery_trial", "delivery_filtered", "delivery_cooling",
+                         "delivery_relative", "delivery_trial", "delivery_head_trial", "delivery_filtered", "delivery_cooling",
                          "delivery_priority", "delivery_no_history", "delivery_keep_native",
                          "delivery_no_gain", "delivery_single", "delivery_bypass"):
                 if audit.get(flag):
                     counts[flag] += 1
-            if endpoint and row.get("preferred_endpoint_id") != endpoint:
+            alternate = endpoint and row.get("preferred_endpoint_id") != endpoint
+            if alternate:
                 counts["alternate"] += 1
+            if "winner_start_ms" in audit and "winner_dial_ms" in audit:
+                prefix = "alternate_" if alternate else "primary_"
+                counts[prefix + "timed"] += 1
+                counts[prefix + "start_ms"] += audit["winner_start_ms"]
+                counts[prefix + "dial_ms"] += audit["winner_dial_ms"]
         elif event == "smart_media_health" and flow in self.pending:
             self.counts[hour, self.pending[flow]][row["health_action"]] += 1
         elif "outcome" in row and flow in self.pending:

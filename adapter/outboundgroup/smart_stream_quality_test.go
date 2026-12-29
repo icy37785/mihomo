@@ -1,6 +1,8 @@
 package outboundgroup
 
 import (
+	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
@@ -48,6 +50,135 @@ func TestStreamResetRevokesLiveSpeed(t *testing.T) {
 	d.report(s, m)
 	_, changed = s.preferStream(m, all, all[:1], false)
 	require.False(t, changed, "a failed transfer cannot retain live speed preference")
+}
+
+func TestYouTubeUDPWeakReplyNeedsTwoIndependentFlows(t *testing.T) {
+	s := newTCPContractGroup(t)
+	now := time.Now()
+	makeReply := func(start time.Time) *smartDelivery {
+		first := int64(55)
+		return &smartDelivery{
+			FlowID:  fmt.Sprintf("flow-%d", start.UnixNano()),
+			Network: "udp", stream: "googlevideo.com", EndpointID: "bad",
+			Outcome: "response", FirstResponseMS: &first, Downloaded: 10 << 10,
+			Uploaded: 8 << 10, LifetimeMS: 60_000, started: start,
+		}
+	}
+	require.True(t, weakUDPReply(makeReply(now)))
+	firstReply := makeReply(now)
+	require.False(t, s.streamResult(firstReply, now))
+	v, ok := s.streams().Get(streamKey{"googlevideo.com", "bad", C.UDP})
+	require.True(t, ok)
+	require.Equal(t, "media_udp_weak_miss", firstReply.HealthAction)
+	secondReply := makeReply(now.Add(time.Second))
+	require.True(t, s.streamResult(secondReply, now.Add(time.Second)))
+	v, _ = s.streams().Get(streamKey{"googlevideo.com", "bad", C.UDP})
+	require.True(t, v.avoided(now.Add(time.Second)))
+	require.Equal(t, "media_udp_weak_avoid", secondReply.HealthAction)
+}
+
+func TestYouTubeUDPUnobservedWeakReplyNeedsTwoIndependentFlows(t *testing.T) {
+	s := newTCPContractGroup(t)
+	now := time.Now()
+	makeUnobserved := func(start time.Time) *smartDelivery {
+		return &smartDelivery{
+			FlowID:  fmt.Sprintf("unobserved-%d", start.UnixNano()),
+			Network: "udp", stream: "googlevideo.com", EndpointID: "bad",
+			Outcome: "unobserved", Downloaded: 10 << 10, Uploaded: 8 << 10,
+			LifetimeMS: 60_000, started: start,
+		}
+	}
+	first := makeUnobserved(now)
+	require.True(t, weakUDPReply(first))
+	require.False(t, s.streamResult(first, now))
+	require.Equal(t, "media_udp_weak_miss", first.HealthAction)
+	second := makeUnobserved(now.Add(time.Second))
+	require.True(t, s.streamResult(second, now.Add(time.Second)))
+	require.Equal(t, "media_udp_weak_avoid", second.HealthAction)
+	v, ok := s.streams().Get(streamKey{"googlevideo.com", "bad", C.UDP})
+	require.True(t, ok)
+	require.True(t, v.avoided(now.Add(time.Second)))
+}
+
+func seedMedia(t *testing.T, m *C.Metadata) string {
+	t.Helper()
+	k := mediaHost(m)
+	require.NotEmpty(t, k)
+	learnedMediaHosts.Set(k, struct{}{})
+	t.Cleanup(func() { learnedMediaHosts.Delete(k) })
+	return k
+}
+
+func TestLiveWeakAcrossFirstReads(t *testing.T) {
+	s := newTCPContractGroup(t)
+	m := &C.Metadata{Host: "edge.example", DstPort: 443, NetWork: C.UDP}
+	k := streamKey{seedMedia(t, m), "bad", C.UDP}
+	start := time.Now()
+	for i := 0; i < 2; i++ {
+		at := start.Add(time.Duration(i) * 15 * time.Second)
+		d := &smartDelivery{Network: "udp", EndpointID: "bad", started: at, ConfigurationID: smartexternal.Default.Identity().ConfigurationID}
+		d.initMedia(m)
+		s.liveMediaReply(d, time.Now())
+		o := smartDownloadObserver{delivery: d, group: s}
+		info := &statistic.TrackerInfo{Metadata: m, Start: at}
+		o.observeStream(info, at.Add(11*time.Second), 5000, 32000, 0)
+		v, ok := s.streams().Get(k)
+		require.True(t, ok)
+		require.Equal(t, i == 1, v.avoided(at.Add(12*time.Second)))
+		d.Downloaded, d.Uploaded, d.LifetimeMS, d.Outcome = 32000, 5000, 12000, "unobserved"
+		require.False(t, s.streamResult(d, at.Add(12*time.Second)))
+		require.Empty(t, d.HealthAction)
+	}
+}
+
+func TestMediaDomainIsObservable(t *testing.T) {
+	d := &smartDelivery{Network: "udp", stream: "googlevideo.com", MediaDomain: "googlevideo.com"}
+	data, err := json.Marshal(d)
+	require.NoError(t, err)
+	var got map[string]any
+	require.NoError(t, json.Unmarshal(data, &got))
+	require.Equal(t, "googlevideo.com", got["media_domain"])
+}
+
+func TestNonYouTubeUDPSmallReplyIsNotWeakVideoEvidence(t *testing.T) {
+	now := time.Now()
+	first := int64(55)
+	d := &smartDelivery{Network: "udp", stream: "", EndpointID: "bad", Outcome: "response", FirstResponseMS: &first, Downloaded: 10 << 10, Uploaded: 8 << 10, LifetimeMS: 60_000, started: now}
+	require.False(t, weakUDPReply(d))
+}
+
+func TestLearnedMediaUDPSmallReplyIsWeakEvidence(t *testing.T) {
+	now := time.Now()
+	first := int64(55)
+	d := &smartDelivery{Network: "udp", stream: "cdn-live.example", EndpointID: "bad", Outcome: "response", FirstResponseMS: &first, Downloaded: 33 << 10, Uploaded: 4 << 10, LifetimeMS: 31_000, started: now}
+	require.True(t, weakUDPReply(d))
+}
+
+func TestUnknownMediaHostIsBehaviorClassified(t *testing.T) {
+	for _, network := range []string{"tcp", "udp"} {
+		m := &C.Metadata{Host: network + ".example", DstPort: 8443}
+		k := mediaHost(m)
+		require.Empty(t, streamScope(m))
+		now := time.Now()
+		d := &smartDelivery{Network: network, started: now}
+		d.initMedia(m)
+		d.observeRole(now.Add(3*time.Second), 4000, 33000, false, true)
+		require.Empty(t, streamScope(m))
+		d.observeRole(now.Add(6*time.Second), 4000, 2<<20, true, false)
+		require.Equal(t, k, streamScope(m))
+		require.Equal(t, "media", d.Purpose)
+		require.Equal(t, k, d.MediaDomain)
+		learnedMediaHosts.Delete(k)
+		for i := 0; i < 2; i++ {
+			at := now.Add(time.Duration(i) * 4 * time.Second)
+			seg := &smartDelivery{Network: network, started: at}
+			seg.initMedia(m)
+			seg.observeRole(at.Add(3*time.Second), 4000, 520<<10, false, true)
+			require.Equal(t, i == 1, streamScope(m) != "")
+		}
+		learnedMediaHosts.Delete(k)
+		mediaSegments.Delete(k)
+	}
 }
 
 func TestStreamQualityHistory(t *testing.T) {
@@ -257,7 +388,7 @@ func TestStreamCapacityRestart(t *testing.T) {
 
 func TestStreamCapacityHistoryLimits(t *testing.T) {
 	now := time.Now()
-	key := streamKey{"googlevideo.com", "deadbeefdeadbeefdeadbeefdeadbeef", C.TCP}
+	key := streamKey{"123456789abcdef0123456789abcdef0", "deadbeefdeadbeefdeadbeefdeadbeef", C.TCP}
 	s := newTCPContractGroup(t)
 	save := func(start, at time.Duration, rate int64) {
 		s.saveMedia(key, now.Add(start), smart.MediaSample{At: now.Add(at).UnixMilli(), Rate: rate})
@@ -400,7 +531,7 @@ func TestStreamDeferSlowRace(t *testing.T) {
 func TestStreamSlowHistoryWhileRunning(t *testing.T) {
 	s := newTCPContractGroup(t)
 	now := time.Now()
-	key := streamKey{"googlevideo.com", "0123456789abcdef0123456789abcdef", C.TCP}
+	key := streamKey{"123456789abcdef0123456789abcdef0", "0123456789abcdef0123456789abcdef", C.TCP}
 	ms := int64(51)
 	d := &smartDelivery{stream: key.scope, EndpointID: key.id, Network: "tcp", Outcome: "response", Downloaded: 12 << 20, FirstResponseMS: &ms, SustainedRate: 41000, started: now.Add(-4*time.Hour - time.Minute)}
 	require.True(t, s.streamResult(d, now.Add(-4*time.Hour)))
@@ -422,7 +553,7 @@ func TestStreamSlowHistoryWhileRunning(t *testing.T) {
 
 func TestStreamRecoveryOnlyClearsOwnHint(t *testing.T) {
 	s := newTCPContractGroup(t)
-	key := streamKey{"googlevideo.com", "0123456789abcdef0123456789abcdef", C.TCP}
+	key := streamKey{"123456789abcdef0123456789abcdef0", "0123456789abcdef0123456789abcdef", C.TCP}
 	now := time.Now()
 	for _, at := range []time.Time{now.Add(-time.Hour), now} {
 		s.saveMedia(key, at.Add(-time.Second), smart.MediaSample{At: at.UnixMilli(), Slow: true})

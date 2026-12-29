@@ -27,7 +27,7 @@ func (s *Smart) streams() *lru.LruCache[streamKey, streamStatus] {
 type streamSample struct {
 	firstUpload, waitingSince    time.Time
 	waitBytes                    int64
-	waiting                      bool
+	waiting, weak                bool
 	slow, fast, low, limited     int
 	constrained                  bool
 	penalized, announced, silent bool
@@ -121,22 +121,37 @@ func (q *streamSample) observe(udp bool, now time.Time, up, down int64, rate flo
 	return ""
 }
 
-// The first real reply ends the trial immediately. Only a completed
-// association can contribute dial-time samples or sustained throughput.
+// A first datagram ends the trial, but cannot erase prior weak evidence.
+// mediaHost is immutable across socket callbacks and tracker updates.
 func (s *Smart) liveMediaReply(d *smartDelivery, now time.Time) {
-	if d == nil || d.stream == "" || d.EndpointID == "" || d.mixed.Load() || s.ctx.Err() != nil || s.selected.Load() != "" || d.ConfigurationID != smartexternal.Default.Identity().ConfigurationID {
+	if d == nil || d.mediaHost == "" || d.EndpointID == "" || d.mixed.Load() || s.ctx.Err() != nil || s.selected.Load() != "" || d.ConfigurationID != smartexternal.Default.Identity().ConfigurationID {
 		return
 	}
-	s.streams().Compute(streamKey{d.stream, d.EndpointID, C.UDP}, func(v streamStatus, _ bool) (streamStatus, bool) {
-		v.mediaReply(d.started, now)
-		return v, false
+	if d.stream == "" {
+		return
+	}
+	s.streams().Compute(streamKey{d.stream, d.EndpointID, C.UDP}, func(v streamStatus, found bool) (streamStatus, bool) {
+		if v.lastMiss.IsZero() || now.Sub(v.lastMiss) >= 90*time.Second {
+			v.mediaReply(d.started, now)
+		} else {
+			// Keep recent weak evidence until this connection has enough
+			// sustained data to prove recovery.
+			v.pendingUntil = time.Time{}
+		}
+		return v, !found
 	})
 }
 
 // Called under the observer lock. A change only affects subsequent flows.
 func (o *smartDownloadObserver) observeStream(info *statistic.TrackerInfo, now time.Time, up, down int64, rate float64) {
 	d := o.delivery
-	if d == nil || d.stream == "" || d.mixed.Load() || o.group.ctx.Err() != nil || o.group.selected.Load() != "" || d.ConfigurationID != smartexternal.Default.Identity().ConfigurationID {
+	if d == nil || d.mixed.Load() || o.group.ctx.Err() != nil || o.group.selected.Load() != "" || d.ConfigurationID != smartexternal.Default.Identity().ConfigurationID {
+		return
+	}
+	if d.stream == "" && rate > 0 && d.lastRate > 0 {
+		d.observeRole(now, up, down, true, false)
+	}
+	if d.stream == "" {
 		return
 	}
 	if down >= 1<<20 && statistic.SmartTrafficObservationEnabled() {
@@ -145,6 +160,10 @@ func (o *smartDownloadObserver) observeStream(info *statistic.TrackerInfo, now t
 		}
 	}
 	action := o.stream.observe(d.Network == "udp", now, up, down, rate, o.quality.start.IsZero(), o.quality.slowWindows)
+	if action == "" && !o.stream.weak && d.Network == "udp" && weakPayload(up, down, now.Sub(info.Start)) && now.Sub(info.Start) >= 10*time.Second && up > o.upload {
+		o.stream.weak = true
+		action = "weak"
+	}
 	if d.Network == "tcp" && o.download == 0 && down > 0 && lateSmallReply(d.first.Load()-1, down) {
 		action = "media_late"
 		o.stream.penalized = true
@@ -159,7 +178,15 @@ func (o *smartDownloadObserver) observeStream(info *statistic.TrackerInfo, now t
 	var sample smart.MediaSample
 	s.streams().Compute(key, func(v streamStatus, _ bool) (streamStatus, bool) {
 		previous := v.hint
-		accepted = v.live(action, d, now)
+		if action == "weak" {
+			action = v.missAction(d, now, "media_udp_weak_")
+			accepted = action != ""
+			if action == "media_udp_weak_avoid" {
+				v.hint = smart.MediaSample{At: now.UnixMilli()}
+			}
+		} else {
+			accepted = v.live(action, d, now)
+		}
 		sample = v.hint
 		if action == "media_recovered" {
 			sample = previous
@@ -169,7 +196,7 @@ func (o *smartDownloadObserver) observeStream(info *statistic.TrackerInfo, now t
 	if !accepted {
 		return
 	}
-	invalidate := action == "media_udp_silent" || action == "media_slow" || action == "media_late"
+	invalidate := action == "media_udp_silent" || action == "media_slow" || action == "media_late" || action == "media_udp_weak_avoid"
 	if action == "media_limited" || invalidate {
 		s.saveMedia(key, d.started, sample)
 	} else if action == "media_recovered" && sample.At > 0 {
@@ -179,7 +206,7 @@ func (o *smartDownloadObserver) observeStream(info *statistic.TrackerInfo, now t
 		invalidated = s.store.InvalidateUnwrapResult(s.Name(), s.configName, d.cacheKey, d.winner)
 	}
 	if statistic.SmartTrafficObservationEnabled() {
-		logSmartDecision(map[string]any{"event": "smart_media_health", "flow_id": d.FlowID, "network": d.Network, "node": d.Node, "group": s.Name(), "health_action": action, "downloaded_bytes": down, "uploaded_bytes": up, "download_bytes_per_second": rate, "cache_invalidated": invalidated})
+		logSmartDecision(map[string]any{"event": "smart_media_health", "flow_id": d.FlowID, "network": d.Network, "node": d.Node, "group": s.Name(), "health_action": action, "media_domain": d.stream, "downloaded_bytes": down, "uploaded_bytes": up, "download_bytes_per_second": rate, "cache_invalidated": invalidated})
 	}
 }
 

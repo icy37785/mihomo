@@ -2,6 +2,7 @@ package outboundgroup
 
 import (
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/metacubex/mihomo/component/smart"
@@ -33,19 +34,14 @@ func mediaHintAge(sample smart.MediaSample) time.Duration {
 	return streamHintAge
 }
 
-// Legacy YouTube samples mixed page transfers with video payloads.
 func (k streamKey) historyTag() string {
-	tag := k.scope + "/" + k.network.String()
-	if k.scope == "googlevideo.com" {
-		return "cdn/" + tag
-	}
-	return tag
+	return k.scope + "/" + k.network.String()
 }
 
 // Persist only route fingerprints, never display names or live flow state.
 // Merge through the same per-node lock and write queue as other node data.
 func (s *Smart) saveMedia(k streamKey, start time.Time, sample smart.MediaSample) {
-	if !mediaFingerprint(k.id) || s.store == nil || s.ctx == nil || s.ctx.Err() != nil || smartMediaDomain(k.scope) != k.scope {
+	if !mediaFingerprint(k.id) || k.scope == "" || s.store == nil || s.ctx == nil || s.ctx.Err() != nil {
 		return
 	}
 	tag := k.historyTag()
@@ -63,6 +59,15 @@ func (s *Smart) saveMedia(k streamKey, start time.Time, sample smart.MediaSample
 		}
 		if old.At > sample.At || old.At > start.UnixMilli() && (old.Rate == 0 || sample.Rate == 0) {
 			return
+		}
+		if _, exists := n.Media[tag]; !exists && len(n.Media) >= 64 {
+			var oldest string
+			for key, value := range n.Media {
+				if oldest == "" || value.At < n.Media[oldest].At {
+					oldest = key
+				}
+			}
+			delete(n.Media, oldest)
 		}
 		n.Media[tag] = sample
 	})
@@ -89,15 +94,33 @@ func (s *Smart) restoreMedia(now time.Time) {
 		if n.Name != id {
 			continue
 		}
-		for _, scope := range []string{"googlevideo.com", "hls.ttvnw.net"} {
-			for _, network := range []C.NetWork{C.TCP, C.UDP} {
-				key := streamKey{scope, id, network}
-				v, ok := n.Media[key.historyTag()]
-				if !ok || v.At > now.UnixMilli() || now.Sub(time.UnixMilli(v.At)) >= mediaHintAge(v) {
-					continue
-				}
-				s.streamCache.Set(key, streamStatus{hint: v})
+		for tag, v := range n.Media {
+			scope, network, ok := mediaHistoryTag(tag)
+			if !ok || v.At > now.UnixMilli() || now.Sub(time.UnixMilli(v.At)) >= mediaHintAge(v) {
+				continue
 			}
+			learnedMediaHosts.Set(scope, struct{}{})
+			s.streamCache.Set(streamKey{scope, id, network}, streamStatus{hint: v})
 		}
 	}
+}
+
+func mediaHistoryTag(tag string) (string, C.NetWork, bool) {
+	parts := strings.Split(tag, "/")
+	if len(parts) == 3 && parts[0] == "cdn" {
+		parts = parts[1:]
+	}
+	if len(parts) != 2 || parts[0] == "" || len(parts[0]) > 253 {
+		return "", C.TCP, false
+	}
+	var network C.NetWork
+	switch parts[1] {
+	case "tcp":
+		network = C.TCP
+	case "udp":
+		network = C.UDP
+	default:
+		return "", C.TCP, false
+	}
+	return parts[0], network, parts[0] != ""
 }
