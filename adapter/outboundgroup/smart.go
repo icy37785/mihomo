@@ -140,6 +140,7 @@ type Smart struct {
 
 	freshNodesGroup singleflight.Group[nodeResult]
 	winnerMu        sync.Mutex
+	deliveryAuditAt atomic.Int64
 	memberIndexMu   sync.Mutex
 	memberIndex     atomic.Pointer[smartMemberIndex]
 
@@ -354,6 +355,7 @@ func (s *Smart) dialSmartTCP(ctx context.Context, metadata *C.Metadata, initial 
 		proxies = s.orderBusinessTCP(ctx, members, proxies)
 	}
 	var plan deliveryPlan
+	var audit *deliveryAudit
 	var pending *pendingDelivery
 	var spread C.Proxy
 	var prior int
@@ -364,7 +366,10 @@ func (s *Smart) dialSmartTCP(ctx context.Context, metadata *C.Metadata, initial 
 		proxies, pool, temporary = s.replacementCandidates(metadata, members, proxies, pool, cached[0])
 	}
 	if business && (!keepPin || temporary) && s.adaptive == nil && len(pool) > 1 {
-		plan = s.planDelivery(ctx, metadata, members, pool, proxies[0], pinned && !keepPin)
+		if ordinary && canSpreadDelivery(metadata) {
+			audit = s.sampleDeliveryAudit(pool, proxies, time.Now())
+		}
+		plan = s.planDeliveryAudited(ctx, metadata, members, pool, proxies[0], pinned && !keepPin, audit)
 		pool = plan.candidates(pool)
 		proxies = plan.candidates(proxies)
 		if better := plan.preferred; better != nil {
@@ -400,6 +405,7 @@ func (s *Smart) dialSmartTCP(ctx context.Context, metadata *C.Metadata, initial 
 	choice := s.externalChoice(ctx, metadata, pool, proxies, pinned && !keepPin, allow)
 	if choice.flowID != "" && statistic.SmartTrafficObservationEnabled() {
 		priority.media.log(choice.flowID, s.Name(), choice.selection.Comparison.PreferredNode)
+		audit.log(choice.flowID, s.Name(), choice.selection.Comparison.PreferredNode, members, proxies, plan)
 		choice.audit = s.routes(members).poolAudit(metadata, beforeRetry)
 		choice.audit["after_retry"], choice.audit["selected"] = len(pool), len(proxies)
 		if priority.cacheReason != "" {
@@ -442,6 +448,9 @@ func (s *Smart) dialSmartTCP(ctx context.Context, metadata *C.Metadata, initial 
 		if plan.preferred != nil {
 			if plan.trial {
 				choice.audit["delivery_head_trial"] = 1
+				if plan.rediscovery {
+					choice.audit["delivery_rediscovery"] = 1
+				}
 			} else {
 				choice.audit["reliability_promoted"] = 1
 			}

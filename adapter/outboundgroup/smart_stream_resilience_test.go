@@ -180,3 +180,25 @@ func TestMediaBackupEvidence(t *testing.T) {
 	old.issue(now, now)
 	require.Negative(t, old.backupScore(now))
 }
+
+func TestMediaBackupCapacityBeforeHop(t *testing.T) {
+	now := time.Now()
+	a := cachedHopProxy{contractEchoProxy(t, "fast"), "shared"}
+	b := cachedHopProxy{contractEchoProxy(t, "small"), "independent"}
+	all := []C.Proxy{b, a}
+	s := smartUDPTestGroup(t, all...)
+	key := streamKey{"scope", routeID(a), C.UDP}
+	s.streams().Set(key, provenMediaRoute(now))
+	s.streams().Set(streamKey{"scope", routeID(b), C.UDP}, streamStatus{replyUntil: now.Add(time.Minute)})
+	best, _ := s.mediaBackupIndex("scope", all, now, s.getPriorityFactor(a.Name()), map[string]bool{"shared": true}, false)
+	require.Equal(t, 1, best)
+	s.streams().Set(streamKey{"scope", routeID(a), C.TCP}, provenMediaRoute(now))
+	s.streams().Set(key, streamStatus{})
+	s.streams().Set(streamKey{"scope", routeID(b), C.UDP}, streamStatus{})
+	best, score := s.mediaBackupIndex("scope", all, now, s.getPriorityFactor(a.Name()), nil, false)
+	require.Equal(t, 1, best)
+	require.Zero(t, score)
+	s.streams().Set(key, streamStatus{pendingUntil: now.Add(time.Second)})
+	best, _ = s.mediaBackupIndex("scope", all, now, s.getPriorityFactor(a.Name()), nil, false)
+	require.Zero(t, best)
+}

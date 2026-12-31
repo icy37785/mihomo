@@ -9,6 +9,7 @@ import (
 	"github.com/metacubex/mihomo/component/smart"
 	"github.com/metacubex/mihomo/component/smartexternal"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/tunnel/statistic"
 	"github.com/stretchr/testify/require"
 )
@@ -140,6 +141,77 @@ func TestMediaDomainIsObservable(t *testing.T) {
 	require.Equal(t, "googlevideo.com", got["media_domain"])
 }
 
+func TestOldMediaHistoryIsIgnoredUntilVersionedEvidence(t *testing.T) {
+	s := newTCPContractGroup(t)
+
+	id := "0123456789abcdef0123456789abcdef"
+	scope := "old.example"
+	tag := scope + "/tcp"
+	key := streamKey{scope, id, C.TCP}
+	t.Cleanup(func() { learnedMediaHosts.Delete(scope); learnedMediaHosts.Delete("legacy.example") })
+	for _, version := range []int{0, 1, 2} {
+		s.store.UpdateNodeState(s.Name(), s.configName, id, func(n *smart.NodeState) {
+			n.Media = map[string]smart.MediaSample{tag: {At: time.Now().UnixMilli(), Slow: true}}
+			n.MediaVersion = version
+			n.ExitRegion = "JP"
+			n.Media["legacy.example/udp"] = smart.MediaSample{At: time.Now().UnixMilli()}
+		})
+
+		r := newTCPContractGroup(t)
+		r.configName, r.store = s.configName, s.store
+		_, ok := r.streams().Get(key)
+		require.False(t, ok)
+		_, ok = learnedMediaHosts.Get(scope)
+		require.False(t, ok)
+
+	}
+	s.saveMedia(streamKey{scope, id, C.TCP}, time.Now().Add(-time.Second), smart.MediaSample{At: time.Now().UnixMilli(), Rate: 2 << 20})
+	raw, ok := s.store.NodeStateBytes(s.Name(), s.configName, id)
+	require.True(t, ok)
+	var state smart.NodeState
+	require.NoError(t, json.Unmarshal(raw, &state))
+	require.Equal(t, mediaHistoryVersion, state.MediaVersion)
+	require.Len(t, state.Media, 1)
+	require.Equal(t, "JP", state.ExitRegion)
+	require.Equal(t, int64(2<<20), state.Media[tag].Rate)
+	restarted := newTCPContractGroup(t)
+	restarted.configName = s.configName
+	_, ok = restarted.streams().Get(key)
+	require.True(t, ok)
+	_, ok = learnedMediaHosts.Get(scope)
+	require.True(t, ok)
+}
+
+func TestYouTubeMediaWindowReportsRate(t *testing.T) {
+	old := statistic.SmartTrafficObservationEnabled()
+	statistic.SetSmartTrafficObservation(true)
+	defer statistic.SetSmartTrafficObservation(old)
+	events := log.Subscribe()
+	defer log.UnSubscribe(events)
+	now := time.Now()
+	m := &C.Metadata{Host: "edge.googlevideo.com", DstPort: 443, NetWork: C.UDP}
+	info := &statistic.TrackerInfo{Start: now, Metadata: m}
+	d := &smartDelivery{FlowID: "decision-id", EndpointID: "exit", Network: "udp", started: now, ConfigurationID: smartexternal.Default.Identity().ConfigurationID}
+	d.initMedia(m)
+	o := smartDownloadObserver{delivery: d, group: newTCPContractGroup(t), proxy: smartUDPTestProxy{name: "winner"}}
+	for i, size := range []int64{8 << 20, 0, 2 << 20} {
+		info.DownloadTotal.Add(size)
+		o.observe(adaptiveTracker{info: info}, now.Add(time.Duration(i+1)*31*time.Second), false)
+		var row map[string]any
+		smartLogRecord(t, events, "SmartDecision", "smart_media_window", &row)
+		require.Equal(t, "decision-id", row["flow_id"])
+		require.Equal(t, "id", row["tracker_id"])
+		require.Equal(t, "winner", row["node"])
+		require.Equal(t, "googlevideo.com", row["media_domain"])
+		require.Equal(t, float64(size), row["downloaded_bytes"])
+		require.InDelta(t, float64(size)/31, row["download_bytes_per_second"], 0.01)
+		require.NotContains(t, row, "destination")
+		if size == 0 {
+			require.Equal(t, float64(31000), row["download_idle_ms"])
+		}
+	}
+}
+
 func TestNonYouTubeUDPSmallReplyIsNotWeakVideoEvidence(t *testing.T) {
 	now := time.Now()
 	first := int64(55)
@@ -162,20 +234,15 @@ func TestUnknownMediaHostIsBehaviorClassified(t *testing.T) {
 		now := time.Now()
 		d := &smartDelivery{Network: network, started: now}
 		d.initMedia(m)
-		d.observeRole(now.Add(3*time.Second), 4000, 33000, false, true)
+		d.Outcome, d.Uploaded, d.Downloaded = "response", 4000, 520<<10
+		d.observeSegment(now.Add(5 * time.Second))
 		require.Empty(t, streamScope(m))
-		d.observeRole(now.Add(6*time.Second), 4000, 2<<20, true, false)
+		at := now.Add(10 * time.Second)
+		seg := &smartDelivery{Network: network, started: at}
+		seg.initMedia(m)
+		seg.Outcome, seg.Uploaded, seg.Downloaded = "response", 4000, 520<<10
+		seg.observeSegment(at.Add(5 * time.Second))
 		require.Equal(t, k, streamScope(m))
-		require.Equal(t, "media", d.Purpose)
-		require.Equal(t, k, d.MediaDomain)
-		learnedMediaHosts.Delete(k)
-		for i := 0; i < 2; i++ {
-			at := now.Add(time.Duration(i) * 4 * time.Second)
-			seg := &smartDelivery{Network: network, started: at}
-			seg.initMedia(m)
-			seg.observeRole(at.Add(3*time.Second), 4000, 520<<10, false, true)
-			require.Equal(t, i == 1, streamScope(m) != "")
-		}
 		learnedMediaHosts.Delete(k)
 		mediaSegments.Delete(k)
 	}
@@ -612,4 +679,57 @@ func TestStreamNextDaySlowTrial(t *testing.T) {
 	ranked, changed := s.preferStream(m, all, all, true)
 	require.True(t, changed)
 	requireDeliveryPaths(t, []C.Proxy{b, a}, ranked)
+}
+
+func TestWeakUDPDoesNotTeachMedia(t *testing.T) {
+	s := newTCPContractGroup(t)
+	for _, purpose := range []string{"general", "latency"} {
+		m := &C.Metadata{Host: purpose + ".weak.example", DstPort: 443, NetWork: C.UDP}
+		t.Cleanup(func() { learnedMediaHosts.Delete(mediaHost(m)) })
+		for i := 0; i < 4; i++ {
+			d := &smartDelivery{Network: "udp", Purpose: purpose, Outcome: "unobserved", Uploaded: 10676, Downloaded: 12007, LifetimeMS: 61000, started: time.Now().Add(-61 * time.Second)}
+			d.initMedia(m)
+			d.report(s, m)
+			require.Empty(t, streamScope(m))
+			require.Empty(t, d.MediaDomain)
+		}
+	}
+}
+
+func TestMediaLimitedHysteresis(t *testing.T) {
+	var q streamSample
+	tick := func(rate float64) string { return q.observe(true, time.Now(), 1000, 12<<20, rate, false, 4) }
+	require.Empty(t, tick(streamFastRate))
+	require.Equal(t, "media_fast", tick(streamFastRate))
+	for i := 0; i < 8; i++ {
+		require.Empty(t, tick(980<<10))
+	}
+	for i := 0; i < 3; i++ {
+		require.Empty(t, tick(800<<10))
+	}
+	require.Equal(t, "media_limited", tick(800<<10))
+	for i := 0; i < 2; i++ {
+		require.Empty(t, tick(streamFastRate))
+	}
+	require.Equal(t, "media_recovered", tick(streamFastRate))
+}
+
+func TestSustainedBulkDoesNotTeachMedia(t *testing.T) {
+	s := newTCPContractGroup(t)
+	m := fallbackMetadata()
+	m.Host = "bulk-only.example"
+	t.Cleanup(func() { learnedMediaHosts.Delete(m.Host) })
+	now := time.Now()
+	info := &statistic.TrackerInfo{Metadata: m, Start: now}
+	d := &smartDelivery{Network: "tcp", Purpose: "general", started: now, ConfigurationID: smartexternal.Default.Identity().ConfigurationID}
+	d.initMedia(m)
+	o := smartDownloadObserver{delivery: d, group: s, proxy: contractEchoProxy(t, "a")}
+	for i := 1; i <= 30; i++ {
+		info.UploadTotal.Add(100)
+		info.DownloadTotal.Add(1 << 20)
+		o.observe(adaptiveTracker{info: info}, now.Add(time.Duration(i)*time.Second), false)
+	}
+	require.Empty(t, streamScope(m))
+	require.Empty(t, d.MediaDomain)
+	require.Positive(t, d.windows)
 }

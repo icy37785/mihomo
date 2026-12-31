@@ -21,6 +21,8 @@ const (
 // A live speed signal is provisional. Only distinct completed transfers
 // contribute to the longer history for this CDN, transport and route.
 type streamStatus struct {
+	silence                        udpSilence
+	segments                       segmentHistory
 	hint                           smart.MediaSample
 	wave                           udpWave
 	lastReply, lastMiss, missUntil time.Time
@@ -165,6 +167,43 @@ func (v *streamStatus) live(action string, d *smartDelivery, now time.Time) bool
 	return true
 }
 
+// Short TCP segments are ordering evidence only. Exclude overlap and
+// include connection overhead so parallel bursts cannot prove capacity.
+type segmentHistory struct {
+	last  time.Time
+	count int
+	rate  float64
+}
+
+func (v *streamStatus) recordSegment(d *smartDelivery, now time.Time) {
+	h := &v.segments
+	if d.started.Before(h.last) {
+		return
+	}
+	if now.Sub(h.last) > 90*time.Second || !h.last.After(v.lastIssue) || !h.last.After(v.lastSlow) {
+		*h = segmentHistory{}
+	}
+	h.last = now
+	if d.ShortRate < streamLowRate || *d.FirstResponseMS >= 1000 {
+		h.count, h.rate = 0, 0
+		return
+	}
+	if h.count == 0 {
+		h.rate = d.ShortRate
+	} else {
+		h.rate = (h.rate + d.ShortRate) / 2
+	}
+	h.count++
+}
+
+func (v streamStatus) segmentRank(now time.Time) float64 {
+	h := v.segments
+	if h.count < 3 || now.Sub(h.last) >= 90*time.Second || !h.last.After(v.lastIssue) || !h.last.After(v.lastSlow) {
+		return 0
+	}
+	return .5 + .4*math.Min(1, h.rate/streamFastRate)
+}
+
 func (s *Smart) streamResult(d *smartDelivery, now time.Time) bool {
 	if d.stream == "" && d.Network == "udp" && d.business != "" && d.EndpointID != "" {
 		return s.udpReplyEvidence(d, now)
@@ -183,17 +222,18 @@ func (s *Smart) streamResult(d *smartDelivery, now time.Time) bool {
 	// Keep the full connection overhead. Two independent short completions
 	// are the minimum to earn the credit of one full sustained transfer.
 	rate := d.SustainedRate
-	short := responded && rate == 0 && d.Downloaded >= 2<<20 && d.LifetimeMS >= 1000 && d.LifetimeMS <= 10000 && *d.FirstResponseMS < d.LifetimeMS
+	segment := net == C.TCP && d.Downloaded >= 1<<20 && d.Downloaded <= 4<<20 && d.Uploaded > 0 && d.Uploaded <= d.Downloaded/8
+	short := responded && rate == 0 && (d.Downloaded >= 2<<20 || segment) && d.LifetimeMS >= 1000 && d.LifetimeMS <= 10000 && *d.FirstResponseMS < d.LifetimeMS
 	if short {
 		rate = float64(d.Downloaded) * 1000 / float64(d.LifetimeMS)
 		d.ShortRate = rate
 	}
-	proven := responded && d.Downloaded >= 1<<20 && rate > 0
+	proven := responded && d.Downloaded >= 1<<20 && rate > 0 && (!short || d.Downloaded >= 2<<20)
 	// A late small reply is a temporary quality signal, not a transport fault.
 	slow := responded && (net == C.TCP && lateSmallReply(*d.FirstResponseMS, d.Downloaded) ||
 		d.SustainedRate > 0 && d.SustainedRate < streamSlowRate && d.Downloaded >= 1<<20)
 	weak := net == C.UDP && (d.unanswered(now, 1200, 500*time.Millisecond) || weakUDPReply(d))
-	if !slow && !weak && !failed && !proven && !(net == C.UDP && responded) {
+	if !slow && !weak && !failed && !proven && !(segment && short) && !(net == C.UDP && responded) {
 		return false
 	}
 	key := streamKey{d.stream, d.EndpointID, net}
@@ -225,6 +265,9 @@ func (s *Smart) streamResult(d *smartDelivery, now time.Time) bool {
 				if d.Downloaded >= 1<<20 && (rate == 0 || rate >= streamSlowRate) {
 					v.bulkUntil = now.Add(5 * time.Minute)
 				}
+			}
+			if segment && short {
+				v.recordSegment(d, now)
 			}
 			if !proven {
 				return v, false
@@ -331,6 +374,53 @@ func weakPayload(up, down int64, age time.Duration) bool {
 	return down > 0 && down < streamUDPWeakBytes && age >= streamUDPWeakLife && up >= 2400
 }
 
+// Count non-overlapping failures over a longer window than the short
+// burst guard. A single silent destination cannot escalate an entire route.
+type udpSilence struct {
+	last, previous, other time.Time
+	until                 time.Time
+	target                string
+}
+
+func (u *udpSilence) restricted(now time.Time) bool {
+	return now.Before(u.until)
+}
+
+func (u *udpSilence) note(target string, now time.Time) bool {
+	if target == "" {
+		return u.restricted(now)
+	}
+	// The two most recent misses bound the count. The most recent
+	// different target proves diversity in the same rolling window.
+	const window = 30 * time.Minute
+	if u.target != target {
+		u.other = u.last
+		u.target = target
+	}
+	if u.restricted(now) || now.Sub(u.previous) < window && now.Sub(u.other) < window {
+		u.until = now.Add(window)
+	}
+	u.previous, u.last = u.last, now
+	return u.restricted(now)
+}
+
+// One admission per minute while waiting for an actual reply. Concurrent
+// lookups share the lease by route fingerprint, including renamed aliases.
+func (s *Smart) admitUDPTrial(key streamKey, now time.Time) (allowed bool) {
+	s.streams().Compute(key, func(v streamStatus, found bool) (streamStatus, bool) {
+		if !v.silence.restricted(now) {
+			allowed = !v.avoided(now)
+			return v, !found
+		}
+		if !v.avoided(now) && !now.Before(v.pendingUntil) {
+			v.pendingUntil = now.Add(time.Minute)
+			allowed = true
+		}
+		return v, false
+	})
+	return
+}
+
 // Plain UDP has no throughput target. Require two independent unanswered
 // writes within the same business policy and never promote a small reply.
 func (s *Smart) udpReplyEvidence(d *smartDelivery, now time.Time) (avoid bool) {
@@ -341,10 +431,21 @@ func (s *Smart) udpReplyEvidence(d *smartDelivery, now time.Time) (avoid bool) {
 	key := streamKey{"udp:" + d.business, d.EndpointID, C.UDP}
 	s.streams().Compute(key, func(v streamStatus, found bool) (streamStatus, bool) {
 		if reply {
-			v.confirmReply(d.started, now)
+			if v.confirmReply(d.started, now) {
+				if v.silence.restricted(now) {
+					d.HealthAction = "udp_path_recovered"
+				}
+				v.silence = udpSilence{}
+				v.pendingUntil = time.Time{}
+			}
 			return v, !found
 		}
 		avoid = v.shortMiss(d, now)
+		if d.HealthAction != "" && v.silence.note(d.TargetTag, now) {
+			v.missUntil = now.Add(5 * time.Minute)
+			d.HealthAction = "udp_path_avoid"
+			avoid = true
+		}
 		return v, false
 	})
 	return

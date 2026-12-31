@@ -114,7 +114,7 @@ func (s *Smart) takeMediaBackup(scope string, candidates []C.Proxy, now time.Tim
 	}
 	tier := s.getPriorityFactor(candidates[0].Name())
 	for {
-		best, score := s.mediaBackupIndex(scope, candidates, now, tier, used)
+		best, score := s.mediaBackupIndex(scope, candidates, now, tier, used, false)
 		p := candidates[best]
 		if score == 0 {
 			claimed := false
@@ -135,23 +135,30 @@ func (s *Smart) takeMediaBackup(scope string, candidates []C.Proxy, now time.Tim
 
 // Prefer independent paths within the same priority and evidence class.
 // A known reply still beats an untested path, even on a shared hop.
-func (s *Smart) mediaBackupIndex(scope string, candidates []C.Proxy, now time.Time, tier float64, used map[string]bool) (int, float64) {
-	best, score := 0, -2.
+func (s *Smart) mediaBackupIndex(scope string, candidates []C.Proxy, now time.Time, tier float64, used map[string]bool, parallel bool) (int, float64) {
+	best, score, rank := 0, -2., -2.
 	for i, p := range candidates {
-		if s.getPriorityFactor(p.Name()) != tier {
+		// A parallel dial must be independent. A shared serial favorite
+		// must not hide an eligible independent racer.
+		if s.getPriorityFactor(p.Name()) != tier || parallel && used[smartHop(p)] {
 			continue
 		}
-		v, _ := s.streams().Get(streamKey{scope, routeID(p), C.UDP})
+		key := streamKey{scope, routeID(p), C.UDP}
+		v, _ := s.streams().Get(key)
 		value := v.backupScore(now)
-		better := value > score
-		if len(used) > 0 && (value == score || value > 0 && score > 0) {
+		order := value
+		if !parallel && value == 0 && v.rank(now) == 0 && s.canBorrowCapacity(key, v, C.TCP, now) {
+			order = .1 // Below any native reply. Keep the unknown reservation.
+		}
+		better := order > rank
+		if len(used) > 0 && (order == rank || order > 1 && rank > 1) {
 			shared, bestShared := used[smartHop(p)], used[smartHop(candidates[best])]
 			if shared != bestShared {
 				better = !shared
 			}
 		}
 		if better {
-			best, score = i, value
+			best, score, rank = i, value, order
 		}
 	}
 	return best, score

@@ -76,16 +76,20 @@ type MediaSample struct {
 }
 
 type NodeState struct {
-	Media          map[string]MediaSample `json:"media,omitempty"`
-	Name           string                 `json:"name"`
-	LastChecked    int64                  `json:"last_checked"`
-	BlockedUntil   int64                  `json:"blocked_until"`
-	ThresholdGrade int                    `json:"threshold_grade,omitempty"`
-	ExitRegion     string                 `json:"exit_region,omitempty"`
-	ExitASN        string                 `json:"exit_asn,omitempty"`
-	ExitKey        string                 `json:"exit_key,omitempty"`
-	ExitUpdated    int64                  `json:"exit_updated,omitempty"`
-	ExitFailed     int64                  `json:"exit_failed,omitempty"`
+	Media map[string]MediaSample `json:"media,omitempty"`
+	// MediaVersion identifies the classifier and persistence contract that
+	// produced Media. Zero means history written before versioned media
+	// evidence was introduced and must not be restored.
+	MediaVersion   int    `json:"media_version,omitempty"`
+	Name           string `json:"name"`
+	LastChecked    int64  `json:"last_checked"`
+	BlockedUntil   int64  `json:"blocked_until"`
+	ThresholdGrade int    `json:"threshold_grade,omitempty"`
+	ExitRegion     string `json:"exit_region,omitempty"`
+	ExitASN        string `json:"exit_asn,omitempty"`
+	ExitKey        string `json:"exit_key,omitempty"`
+	ExitUpdated    int64  `json:"exit_updated,omitempty"`
+	ExitFailed     int64  `json:"exit_failed,omitempty"`
 }
 
 type AtomicStatsRecord struct {

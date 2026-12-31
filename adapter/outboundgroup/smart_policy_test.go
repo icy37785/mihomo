@@ -484,3 +484,103 @@ func TestDeliveryBusyBudget(t *testing.T) {
 		})
 	}
 }
+
+func TestPlainUDPRepeatedSilence(t *testing.T) {
+	a, b := smartUDPTestProxy{name: "bad", udp: true}, smartUDPTestProxy{name: "ok", udp: true}
+	all := []C.Proxy{a, b}
+	s := smartUDPTestGroup(t, all...)
+	m := fallbackMetadata()
+	m.NetWork = C.UDP
+	m.SmartBusiness = "test"
+	now := time.Now()
+	record := func(at time.Time, host string, reply bool) string {
+		m.Host = host
+		d := &smartDelivery{Network: "udp", business: m.SmartBusiness, EndpointID: routeID(a), Outcome: "unobserved", Uploaded: 2400, started: at.Add(-3 * time.Second)}
+		d.written.Store(d.started)
+		if reply {
+			ms := int64(80)
+			d.Outcome = "response"
+			d.FirstResponseMS = &ms
+			d.Downloaded = 100
+		}
+		d.applyFeedback(s, m, at)
+		return d.HealthAction
+	}
+	for i := 3; i > 0; i-- {
+		require.Equal(t, "udp_miss", record(now.Add(-time.Duration(i)*3*time.Minute), "a.example", false))
+	}
+	require.Equal(t, "udp_path_avoid", record(now, "b.example", false))
+	paths := func(at time.Time) []C.Proxy { return s.streamCandidates(m, all, all, at) }
+	requireDeliveryPaths(t, all[1:], paths(now.Add(2*time.Minute)))
+	requireDeliveryPaths(t, all[:1], s.streamCandidates(m, all, all[:1], now.Add(time.Minute)))
+	require.Empty(t, record(now.Add(time.Second), "b.example", true))
+	requireDeliveryPaths(t, all[1:], paths(now.Add(4*time.Minute)))
+	trial := now.Add(6 * time.Minute)
+	requireDeliveryPaths(t, all, paths(trial))
+	requireDeliveryPaths(t, all[1:], paths(trial.Add(time.Second)))
+	require.Equal(t, "udp_path_recovered", record(trial.Add(4*time.Second), "c.example", true))
+	requireDeliveryPaths(t, all, paths(trial.Add(5*time.Second)))
+}
+
+func TestSegmentDeliveryRanking(t *testing.T) {
+	a, b := contractEchoProxy(t, "cold"), contractEchoProxy(t, "steady")
+	all := []C.Proxy{a, b}
+	s := newTCPContractGroup(t, all...)
+	m := fallbackMetadata()
+	m.Host = "v.googlevideo.com"
+	now := time.Now()
+	ms := int64(150)
+	key := streamKey{streamScope(m), routeID(b), C.TCP}
+	observe := func(at time.Time) {
+		d := &smartDelivery{Network: "tcp", stream: key.scope, EndpointID: key.id, Outcome: "response", FirstResponseMS: &ms, Downloaded: 1536 << 10, Uploaded: 2000, started: at.Add(-2500 * time.Millisecond), LifetimeMS: 2500}
+		s.streamResult(d, at)
+	}
+	for i := 0; i < 4; i++ {
+		observe(now.Add(-8 * time.Second))
+	}
+	_, changed := s.preferStream(m, all, all[:1], true)
+	require.False(t, changed)
+	observe(now.Add(-4 * time.Second))
+	observe(now)
+	picks, changed := s.preferStream(m, all, all[:1], true)
+	require.True(t, changed)
+	require.Equal(t, b.Name(), picks[0].Name())
+	v, _ := s.streams().Get(key)
+	require.Zero(t, v.score(now))
+	audit := map[string]int{}
+	require.Zero(t, s.mediaTCPWait(t.Context(), m, b, audit))
+	require.Positive(t, audit["media_segment_x100"])
+	rank, _ := s.streamRank(key, now.Add(4*time.Minute))
+	require.Zero(t, rank)
+	v.issue(now, now)
+	s.streams().Set(key, v)
+	_, changed = s.preferStream(m, all, all[:1], true)
+	require.False(t, changed)
+}
+
+func TestPlainUDPProbationBoundaries(t *testing.T) {
+	s := smartUDPTestGroup(t)
+	now := time.Now()
+	var u udpSilence
+	require.False(t, u.note("a", now.Add(-34*time.Minute)))
+	require.False(t, u.note("b", now.Add(-4*time.Minute)))
+	require.False(t, u.note("c", now.Add(-2*time.Minute)))
+	require.True(t, u.note("b", now))
+	key := streamKey{"udp:service", "route", C.UDP}
+	s.streams().Set(key, streamStatus{silence: u})
+	results := make(chan bool, 16)
+	for i := 0; i < cap(results); i++ {
+		go func() { results <- s.admitUDPTrial(key, now.Add(time.Minute)) }()
+	}
+	granted := 0
+	for i := 0; i < cap(results); i++ {
+		if <-results {
+			granted++
+		}
+	}
+	require.Equal(t, 1, granted)
+	require.True(t, s.admitUDPTrial(key, now.Add(2*time.Minute)))
+	require.True(t, u.note("c", now.Add(29*time.Minute)))
+	require.True(t, u.restricted(now.Add(31*time.Minute)))
+	require.False(t, u.restricted(now.Add(time.Hour)))
+}

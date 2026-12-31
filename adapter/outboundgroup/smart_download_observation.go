@@ -139,6 +139,17 @@ type smartDownloadEvent struct {
 	Reference     float64   `json:"reference_bytes_per_second,omitempty"`
 }
 
+// SmartThroughput uses tracker IDs. Link a live window to its decision
+// without waiting for the terminal receipt or copying client addresses.
+func (e smartDownloadEvent) mediaWindow(d *smartDelivery, idle time.Duration) map[string]any {
+	return map[string]any{
+		"event": "smart_media_window", "flow_id": d.FlowID, "tracker_id": e.FlowID,
+		"endpoint_id": d.EndpointID, "node": e.Node, "group": e.Group, "network": e.Network,
+		"media_domain": e.MediaDomain, "duration": e.Duration, "downloaded_bytes": e.Downloaded,
+		"download_bytes_per_second": e.Rate, "download_idle_ms": idle.Milliseconds(),
+	}
+}
+
 func (o *smartDownloadObserver) observeFirstReply(info *statistic.TrackerInfo, now time.Time, down int64) {
 	d, s := o.delivery, o.group
 	if d == nil || d.stream != "" || d.Network != "tcp" || d.business == "" || d.EndpointID == "" || !lateSmallReply(d.first.Load()-1, down) {
@@ -200,28 +211,42 @@ func (o *smartDownloadObserver) observe(tracker statistic.Tracker, now time.Time
 		o.low = false
 	}
 	host, source, family := smartexternal.TrafficScope(info.Metadata)
+	mediaDomain := ""
+	if o.delivery != nil && !o.delivery.mixed.Load() {
+		mediaDomain = o.delivery.stream
+	}
 	event := smartDownloadEvent{SchemaVersion: 1, At: now, FlowID: tracker.ID(), Group: o.group.Name(), Node: o.proxy.Name(),
 		Destination: host, SourceIP: source, AddressFamily: family, Network: info.Metadata.NetWork.String(),
-		MediaDomain: func() string {
-			if o.delivery != nil {
-				return o.delivery.stream
-			}
-			return ""
-		}(),
-		Uploaded: up, Downloaded: down, Duration: now.Sub(info.Start).String()}
+		MediaDomain: mediaDomain,
+		Uploaded:    up, Downloaded: down, Duration: now.Sub(info.Start).String()}
 	var window *smartDownloadEvent
+	var mediaWindow map[string]any
 	if now.Sub(o.reportAt) >= smartDownloadReport {
-		if up != o.reportedUp || down != o.reportedDown {
+		linked := mediaDomain != "" && o.delivery.FlowID != "" && statistic.SmartTrafficObservationEnabled()
+		if up != o.reportedUp || down != o.reportedDown || linked {
 			sample := event
 			sample.Uploaded, sample.Downloaded = up-o.reportedUp, down-o.reportedDown
 			sample.Event, sample.Duration = "transfer_window", now.Sub(o.reportAt).String()
-			window = &sample
+			sample.Rate = float64(sample.Downloaded) / now.Sub(o.reportAt).Seconds()
+			if linked {
+				last := o.lastDown
+				if last.IsZero() {
+					last = info.Start
+				}
+				mediaWindow = sample.mediaWindow(o.delivery, now.Sub(last))
+			}
+			if sample.Uploaded != 0 || sample.Downloaded != 0 {
+				window = &sample
+			}
 		}
 		o.reportAt, o.reportedUp, o.reportedDown = now, up, down
 	}
 	o.last, o.upload, o.download = now, up, down
 	o.mu.Unlock()
 
+	if mediaWindow != nil {
+		logSmartDecision(mediaWindow)
+	}
 	if closed && o.delivery != nil {
 		o.delivery.finish(o.group, tracker)
 	}

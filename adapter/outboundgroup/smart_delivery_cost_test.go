@@ -123,7 +123,7 @@ func TestDeliveryTargetSilenceWindow(t *testing.T) {
 		}
 	}
 	miss := func(id, request string, age time.Duration) bool {
-		return h.targetSilence(&smartDelivery{EndpointID: id, Node: id, RequestID: request, business: "web", Outcome: "no_response"}, m, now.Add(age))
+		return h.targetSilence(&smartDelivery{EndpointID: id, Node: id, RequestID: request, business: "web", Outcome: "no_response"}, m, now.Add(age)) == "target_silence"
 	}
 	require.False(t, miss("unknown", "0", 0))
 	require.False(t, miss("a", "1", 0))
@@ -430,13 +430,21 @@ func TestDeliveryReserveTrialBounded(t *testing.T) {
 	}
 	eligible := map[string]C.Proxy{b.Name(): b, c.Name(): c, d.Name(): d}
 	choose := func() []C.Proxy {
-		return s.distinctAlternates(t.Context(), m, all, all, a, &smartExternalChoice{}, eligible, all)
+		return s.distinctAlternates(t.Context(), m, all, all, a, &smartExternalChoice{}, eligible, all[:3])
 	}
 	m.SmartAttempt = 2
 	requireDeliveryPaths(t, []C.Proxy{b, c}, choose())
 	m.SmartAttempt = 1
+	delete(eligible, d.Name())
+	requireDeliveryPaths(t, []C.Proxy{b, c}, choose())
+	eligible[d.Name()] = d
 	requireDeliveryPaths(t, []C.Proxy{b, d}, choose())
 	requireDeliveryPaths(t, []C.Proxy{b, c}, choose())
+	h := s.businessHealth()
+	key := deliveryKey{id: routeID(a), service: "AI"}
+	require.False(t, h.claimTrial(key, routeID(d), now.Add(40*time.Second), true))
+	require.True(t, h.claimTrial(key, routeID(c), now.Add(40*time.Second), true))
+	require.True(t, h.claimTrial(key, routeID(d), now.Add(3*time.Minute), true))
 }
 
 func TestDeliveryDegradedNativeWithoutHistory(t *testing.T) {
@@ -515,4 +523,112 @@ func TestDeliveryTrialTemporaryDial(t *testing.T) {
 	current, _ := s.store.GetUnwrapResult(s.Name(), s.configName, key)
 	require.Equal(t, []string{"cached", "degraded"}, current)
 	require.Nil(t, s.planDelivery(t.Context(), m, all, all[1:], a, false).preferred)
+}
+
+func TestTargetOverlapBeforeBurst(t *testing.T) {
+	s := newTCPContractGroup(t)
+	now := time.Now()
+	send := func(host string, i int, start time.Time) *smartDelivery {
+		d := &smartDelivery{Network: "tcp", EndpointID: "a", business: "ai", Outcome: "no_response", RequestID: fmt.Sprint(i), started: start}
+		d.applyFeedback(s, &C.Metadata{Host: host, DstPort: 443}, now)
+		return d
+	}
+	start := now.Add(-15 * time.Second)
+	require.False(t, send("one.example", 0, start).SampleLimited)
+	for i := 1; i < 5; i++ {
+		d := send("one.example", i, start)
+		require.True(t, d.SampleLimited)
+		require.Equal(t, "overlap", d.TargetEvidence)
+	}
+	for i, host := range []string{"two.example", "three.example", "four.example"} {
+		d := send(host, i+6, start)
+		require.Equal(t, i == 2, d.HealthAction == "silent_burst_avoid")
+	}
+	now = now.Add(time.Minute)
+	require.False(t, send("one.example", 10, now.Add(-15*time.Second)).SampleLimited)
+}
+
+func TestDeliveryRediscovery(t *testing.T) {
+	a, b, c := contractEchoProxy(t, "slow"), contractEchoProxy(t, "unknown"), contractEchoProxy(t, "former")
+	all := []C.Proxy{a, b, c}
+	s := newTCPContractGroup(t, all...)
+	m := fallbackMetadata()
+	m.SmartBusiness = "service"
+	now := time.Now()
+	record := func(p C.Proxy, at time.Time, ms int64) {
+		d := &smartDelivery{Network: "tcp", EndpointID: routeID(p), business: m.SmartBusiness, started: at.Add(-time.Second), Outcome: "response", FirstResponseMS: &ms}
+		s.businessHealth().deliveryResult(d, at)
+	}
+	for i := 0; i < 12; i++ {
+		record(c, now.Add(-15*time.Minute), 150)
+	}
+	for i := 0; i < 6; i++ {
+		record(a, now.Add(time.Duration(i-6)*3*time.Second), 1400)
+	}
+	plan := s.planDelivery(t.Context(), m, all, all, a, true)
+	require.True(t, plan.trial)
+	require.Equal(t, c.Name(), plan.preferred.Name())
+	require.True(t, plan.rediscovery)
+	h := s.businessHealth()
+	v, _ := h.delivery.Get(deliveryKey{id: routeID(c), service: m.SmartBusiness})
+	require.False(t, v.history.rediscover(now), "proof spent")
+	require.Nil(t, s.planDelivery(t.Context(), m, all, all, a, true).preferred)
+}
+
+func TestRediscoveryRevoked(t *testing.T) {
+	now := time.Now()
+	var history serviceHistory
+	ms := int64(180)
+	for i := 0; i < 12; i++ {
+		history.observe(&smartDelivery{started: now.Add(-time.Second), Outcome: "response", FirstResponseMS: &ms}, now)
+	}
+	require.False(t, history.rediscover(now.Add(time.Minute)))
+	require.True(t, history.rediscover(now.Add(15*time.Minute)))
+	require.False(t, history.rediscover(now.Add(time.Hour)))
+	for _, outcome := range []string{"no_response", "transport_error", "response"} {
+		h := history
+		slow := int64(1500)
+		h.observe(&smartDelivery{started: now, Outcome: outcome, FirstResponseMS: &slow}, now.Add(time.Minute))
+		require.False(t, h.rediscover(now.Add(20*time.Minute)))
+	}
+}
+
+func TestRepeatedInterruptions(t *testing.T) {
+	for _, multi := range []bool{false, true} {
+		var q serviceQuality
+		now := time.Now()
+		ms := int64(100)
+		submit := func(outcome, target string) string {
+			now = now.Add(time.Second)
+			return q.observe(&smartDelivery{started: now.Add(-time.Millisecond), Network: "tcp", Outcome: outcome, TargetTag: target, FirstResponseMS: &ms, RequestID: now.String()}, now)
+		}
+		for i := 0; i < 3; i++ {
+			for j := 0; j < 5; j++ {
+				target := "a"
+				if multi && j == 2 {
+					target = "b"
+				}
+				action := submit("response_then_error", target)
+				if j == 4 {
+					require.Equal(t, "interrupted_avoid", action)
+				}
+			}
+			duration := 45 * time.Second
+			if multi {
+				duration <<= i
+			}
+			require.Equal(t, duration, q.avoidUntil.Sub(now))
+			now = q.avoidUntil.Add(6 * time.Minute)
+		}
+		if multi {
+			now = q.avoidUntil
+			require.True(t, q.onProbation(now))
+			require.Equal(t, 10*time.Second, (deliveryState{quality: q}).trialInterval(now, false))
+			require.Empty(t, submit("response", "a"))
+			require.Empty(t, q.observe(&smartDelivery{Network: "tcp", started: now.Add(-time.Second), Outcome: "response", FirstResponseMS: &ms}, now))
+			require.True(t, q.onProbation(now))
+			require.Equal(t, "interrupted_recovered", submit("response", "b"))
+			require.False(t, q.onProbation(now))
+		}
+	}
 }

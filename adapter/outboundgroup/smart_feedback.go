@@ -221,6 +221,11 @@ func (d *smartDelivery) finish(s *Smart, t statistic.Tracker) {
 	}
 	if d.Outcome == "transport_error" || d.Outcome == "response_then_error" {
 		d.ErrorClass = deliveryErrorClass(err)
+		// A generic adapter close carries no framing or completion proof.
+		// Preserve bytes, first read and relay direction without training.
+		if d.Network == "tcp" && d.Outcome == "response_then_error" && d.ErrorClass == "closed" {
+			d.Outcome = "response_then_close"
+		}
 	}
 	d.report(s, info.Metadata)
 }
@@ -234,8 +239,7 @@ func (d *smartDelivery) establishedTransfer() bool {
 func (d *smartDelivery) report(s *Smart, m *C.Metadata) {
 	d.pending.release()
 	now := time.Now()
-	d.observeRole(now, d.Uploaded, d.Downloaded, d.SustainedRate > 0, d.Outcome == "response" || d.Outcome == "response_then_error")
-	d.observeWeakRole(now)
+	d.observeSegment(now)
 	if !d.started.IsZero() && (d.Outcome == "transport_error" || d.Outcome == "handshake_error" || d.Outcome == "no_response") {
 		d.FeedbackDelayMS = now.Sub(d.started).Milliseconds()
 	}
@@ -254,10 +258,16 @@ func (d *smartDelivery) invalidateWinner(s *Smart) {
 
 func (d *smartDelivery) applyFeedback(s *Smart, m *C.Metadata, now time.Time) {
 	tcp := d.Network == "tcp" && d.business != "" && d.EndpointID != ""
-	if tcp && !d.mixed.Load() && (d.Outcome == "response" || d.Outcome == "no_response") && s.businessHealth().targetSilence(d, m, now) {
-		d.HealthAction = "target_silence"
-		d.SampleLimited = true
-		return
+	if tcp && !d.mixed.Load() && (d.Outcome == "response" || d.Outcome == "no_response") {
+		if action := s.businessHealth().targetSilence(d, m, now); action != "" {
+			d.HealthAction = action
+			d.SampleLimited = true
+			return
+		}
+	}
+	if !d.mixed.Load() && (tcp && d.Outcome == "response_then_error" && !d.establishedTransfer() ||
+		d.Network == "udp" && d.stream == "" && d.Outcome == "unobserved") {
+		d.TargetTag = deliveryTarget(m)
 	}
 	invalidate := s.streamResult(d, now)
 	if tcp {
@@ -297,7 +307,7 @@ var targetSeed = maphash.MakeSeed()
 
 func (d *smartDelivery) observeTermination(m *C.Metadata, now time.Time) {
 	switch d.Outcome {
-	case "no_response", "transport_error", "response_then_error", "canceled", "unobserved", "handshake_error":
+	case "no_response", "transport_error", "response_then_error", "response_then_close", "canceled", "unobserved", "handshake_error":
 	default:
 		return
 	}
@@ -308,7 +318,9 @@ func (d *smartDelivery) observeTermination(m *C.Metadata, now time.Time) {
 		ms := now.Sub(written).Milliseconds()
 		d.UnansweredMS = &ms
 	}
-	d.TargetTag = deliveryTarget(m)
+	if d.TargetTag == "" {
+		d.TargetTag = deliveryTarget(m)
+	}
 }
 
 func deliveryTarget(m *C.Metadata) string {
@@ -551,7 +563,7 @@ func deliveryErrorClass(err error) string {
 		}
 		// Use fixed labels only. Error messages can contain addresses or credentials.
 		msg := strings.ToLower(err.Error())
-		for _, kind := range []string{"timeout", "closed", "reset", "broken pipe", "refused", "tls", "quic", "eof", "stream canceled", "authentication", "unreachable"} {
+		for _, kind := range []string{"timeout", "reset", "broken pipe", "refused", "tls", "quic", "eof", "stream canceled", "authentication", "unreachable", "closed"} {
 			if strings.Contains(msg, kind) {
 				return strings.ReplaceAll(kind, " ", "_")
 			}

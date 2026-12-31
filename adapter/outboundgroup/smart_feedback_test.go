@@ -380,3 +380,31 @@ func TestSmartTrialScheduleReceipt(t *testing.T) {
 	require.Equal(t, 1, cmp.Weights.NativeFirstWeightedRank)
 	require.Equal(t, "A", cmp.Weights.BeforeRepeatFirst)
 }
+
+func TestDeliveryCandidateObservation(t *testing.T) {
+	old := statistic.SmartTrafficObservationEnabled()
+	defer statistic.SetSmartTrafficObservation(old)
+	a, b := contractEchoProxy(t, "original"), contractEchoProxy(t, "replacement")
+	all := []C.Proxy{a, b}
+	s := newTCPContractGroup(t, all...)
+	now := time.Now()
+	statistic.SetSmartTrafficObservation(false)
+	require.Nil(t, s.sampleDeliveryAudit(all, all[:1], now))
+	statistic.SetSmartTrafficObservation(true)
+	audit := s.sampleDeliveryAudit(all, all[:1], now)
+	require.NotNil(t, audit)
+	require.Nil(t, s.sampleDeliveryAudit(all, all[:1], now.Add(time.Minute)))
+	events := log.Subscribe()
+	defer log.UnSubscribe(events)
+	audit.record(a.Name(), &serviceHistory{lastReply: now.Add(-time.Minute)}, deliveryEstimate{replies: 8}, now)
+	audit.log("trace-id", s.Name(), b.Name(), all, all[1:], deliveryPlan{})
+	var row map[string]any
+	smartLogRecord(t, events, "SmartDecision", "trace-id", &row)
+	require.Equal(t, "smart_delivery_candidate", row["event"])
+	require.Equal(t, "replaced", row["route"])
+	fields := row["candidate_audit"].(map[string]any)
+	require.EqualValues(t, 60, fields["reply_age_s"])
+	require.EqualValues(t, 1, fields["native_rank"])
+	require.EqualValues(t, 0, fields["planned_rank"])
+	require.NotContains(t, row, "destination")
+}

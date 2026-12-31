@@ -23,8 +23,9 @@ func mediaFingerprint(id string) bool {
 }
 
 const (
-	streamHintAge     = 3 * time.Hour
-	streamSlowHintAge = 30 * time.Hour
+	streamHintAge       = 3 * time.Hour
+	streamSlowHintAge   = 30 * time.Hour
+	mediaHistoryVersion = 3 // Only segmented transfers teach unknown media roles.
 )
 
 func mediaHintAge(sample smart.MediaSample) time.Duration {
@@ -46,6 +47,12 @@ func (s *Smart) saveMedia(k streamKey, start time.Time, sample smart.MediaSample
 	}
 	tag := k.historyTag()
 	s.store.UpdateNodeState(s.Name(), s.configName, k.id, func(n *smart.NodeState) {
+		// Do not merge unversioned history into the new behavioral classifier.
+		// The first new sample also performs the one-time migration cleanup.
+		if n.MediaVersion != mediaHistoryVersion {
+			n.Media = nil
+			n.MediaVersion = mediaHistoryVersion
+		}
 		if n.Media == nil {
 			n.Media = make(map[string]smart.MediaSample)
 		}
@@ -92,6 +99,9 @@ func (s *Smart) restoreMedia(now time.Time) {
 			continue
 		}
 		if n.Name != id {
+			continue
+		}
+		if n.MediaVersion != mediaHistoryVersion {
 			continue
 		}
 		for tag, v := range n.Media {

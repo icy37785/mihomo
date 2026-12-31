@@ -84,7 +84,9 @@ func (q *streamSample) observe(udp bool, now time.Time, up, down int64, rate flo
 	}
 	q.slow = consecutiveWindows(q.slow, rate < streamSlowRate)
 	q.low = consecutiveWindows(q.low, rate < streamLowRate)
-	q.limited = consecutiveWindows(q.limited, rate < streamFastRate)
+	// Leave a dead band below fast admission so small rate fluctuations
+	// cannot repeatedly revoke a healthy stream's preference.
+	q.limited = consecutiveWindows(q.limited, rate < streamFastRate*7/8)
 	q.fast = consecutiveWindows(q.fast, rate >= streamFastRate)
 	// Buffered playback can pause after a burst. Require a sustained drop
 	// before moving new requests away from an established fast transfer.
@@ -108,13 +110,17 @@ func (q *streamSample) observe(udp bool, now time.Time, up, down int64, rate flo
 		q.constrained = true
 		return "media_limited"
 	}
-	if q.fast == 2 && (q.penalized || q.constrained) {
+	recovery := 2
+	if q.constrained && !q.penalized {
+		recovery = 3
+	}
+	if q.fast == recovery && (q.penalized || q.constrained) {
 		q.constrained = false
 		q.penalized = false
 		q.announced = true
 		return "media_recovered"
 	}
-	if q.fast == 2 && !q.announced {
+	if q.fast == 2 && !q.announced && !q.constrained {
 		q.announced = true
 		return "media_fast"
 	}
@@ -147,9 +153,6 @@ func (o *smartDownloadObserver) observeStream(info *statistic.TrackerInfo, now t
 	d := o.delivery
 	if d == nil || d.mixed.Load() || o.group.ctx.Err() != nil || o.group.selected.Load() != "" || d.ConfigurationID != smartexternal.Default.Identity().ConfigurationID {
 		return
-	}
-	if d.stream == "" && rate > 0 && d.lastRate > 0 {
-		d.observeRole(now, up, down, true, false)
 	}
 	if d.stream == "" {
 		return
@@ -222,8 +225,10 @@ func (s *Smart) streamCandidates(m *C.Metadata, all, pool []C.Proxy, now time.Ti
 	var kept []C.Proxy
 	var deferred map[string]bool
 	for i, p := range pool {
-		v, _ := s.streams().Get(streamKey{scope, ids[p.Name()], m.NetWork})
-		if v.avoided(now) || m.NetWork == C.UDP && now.Before(v.pendingUntil) && v.score(now) == 0 {
+		key := streamKey{scope, ids[p.Name()], m.NetWork}
+		v, _ := s.streams().Get(key)
+		if v.avoided(now) || m.NetWork == C.UDP && now.Before(v.pendingUntil) && v.score(now) == 0 ||
+			v.silence.restricted(now) && !s.admitUDPTrial(key, now) {
 			if kept == nil {
 				kept = make([]C.Proxy, i, len(pool))
 				copy(kept, pool[:i])
@@ -296,25 +301,39 @@ func (v streamStatus) rank(now time.Time) float64 {
 func (s *Smart) streamRank(key streamKey, now time.Time) (score float64, borrowed bool) {
 	v, _ := s.streams().Get(key)
 	score = v.rank(now)
-	if score != 0 || key.network != C.TCP || now.Sub(v.lastSlow) < 15*time.Minute {
-		return
+	if key.network == C.TCP && score >= 0 {
+		if rank := v.segmentRank(now); rank > score {
+			return rank, false
+		}
+	}
+	if score == 0 && key.network == C.TCP && s.canBorrowCapacity(key, v, C.UDP, now) {
+		return .5, true
+	}
+	return
+}
+
+// Only break cold-start ties. A different transport cannot repair a
+// negative observation or provide a native dial budget.
+func (s *Smart) canBorrowCapacity(key streamKey, v streamStatus, from C.NetWork, now time.Time) bool {
+	if now.Sub(v.lastSlow) < 15*time.Minute || now.Sub(v.lastIssue) < streamMemory {
+		return false
 	}
 	for _, p := range v.recent {
 		if now.Sub(p.at) < streamMemory {
-			return
+			return false
 		}
 	}
-	key.network = C.UDP
+	key.network = from
 	u, ok := s.streams().Get(key)
 	if !ok || u.score(now) <= 1 {
-		return
+		return false
 	}
 	for _, p := range u.recent {
 		if !p.short && p.bytes >= 8<<20 && p.rate >= streamFastRate && p.at.After(u.lastIssue) && p.at.After(u.lastSlow) && now.Sub(p.at) < 10*time.Minute {
-			return .5, true
+			return true
 		}
 	}
-	return
+	return false
 }
 
 // A measured video path can replace an unproven winner within its priority
@@ -434,8 +453,12 @@ func (s *Smart) mediaTCPWait(ctx context.Context, m *C.Metadata, p C.Proxy, audi
 		return 0
 	}
 	v, ok := s.streams().Get(streamKey{scope, routeID(p), C.TCP})
-	score := v.score(time.Now())
+	now := time.Now()
+	score := v.score(now)
 	if audit != nil {
+		if segment := v.segmentRank(now); segment > 0 && score >= 0 && segment > score {
+			audit["media_segment_x100"] = int(segment * 100)
+		}
 		audit["media_tcp_score_x100"] = int(score * 100)
 		if !ok {
 			audit["media_tcp_no_history"] = 1

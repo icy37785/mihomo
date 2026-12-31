@@ -55,6 +55,13 @@ class Rollup:
                 counts[prefix + "timed"] += 1
                 counts[prefix + "start_ms"] += audit["winner_start_ms"]
                 counts[prefix + "dial_ms"] += audit["winner_dial_ms"]
+        elif event == "smart_media_window" and flow in self.pending:
+            counts = self.counts[hour, self.pending[flow]]
+            prefix = "youtube_" if row.get("media_domain") == "googlevideo.com" else "other_media_"
+            counts[prefix + "windows"] += 1
+            counts[prefix + "window_bytes"] += row["downloaded_bytes"]
+            if not row["downloaded_bytes"]:
+                counts[prefix + "empty_windows"] += 1
         elif event == "smart_media_health" and flow in self.pending:
             self.counts[hour, self.pending[flow]][row["health_action"]] += 1
         elif "outcome" in row and flow in self.pending:

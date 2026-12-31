@@ -22,9 +22,10 @@ type deliveryBucket struct {
 	slow, independent int
 }
 type serviceHistory struct {
-	issue, lastStall time.Time
-	stallRequest     string
-	buckets          [6]deliveryBucket
+	issue, lastStall    time.Time
+	lastReply, provenAt time.Time
+	stallRequest        string
+	buckets             [6]deliveryBucket
 }
 type deliveryEstimate struct {
 	samples, replies int
@@ -48,6 +49,7 @@ func (r *serviceHistory) observe(d *smartDelivery, now time.Time) {
 		return
 	}
 	if cost > 0 {
+		r.provenAt = time.Time{}
 		if d.started.Before(r.issue) {
 			return
 		}
@@ -62,18 +64,27 @@ func (r *serviceHistory) observe(d *smartDelivery, now time.Time) {
 	b.loss += cost
 	if d.Outcome == "response" && d.FirstResponseMS != nil {
 		b.replies++
+		r.lastReply = now
 		// SelectionMS includes the head start granted to a different
 		// route. Only charge this endpoint for its own dial and first read.
 		elapsed := math.Min(float64(d.TCPDialMS), 3000) + math.Min(float64(*d.FirstResponseMS), 3000)
 		b.cost += elapsed
 		if elapsed >= 1000 {
+			r.provenAt = time.Time{}
 			b.slow++
 			if !d.started.Before(r.lastStall) && (d.RequestID == "" || r.stallRequest != d.RequestID) {
 				b.independent++
 				r.lastStall, r.stallRequest = now, d.RequestID
 			}
+		} else if elapsed < 500 && !d.started.Before(r.issue) && r.estimate(now).reliable() {
+			r.provenAt = now
 		}
 	}
+}
+
+// Historical evidence may break a trial tie, never restore a score.
+func (r *serviceHistory) rediscover(now time.Time) bool {
+	return !r.provenAt.IsZero() && now.Sub(r.provenAt) < time.Hour && now.Sub(r.lastReply) >= time.Duration(len(r.buckets))*deliveryInterval
 }
 
 func (r *serviceHistory) estimate(now time.Time) (e deliveryEstimate) {
@@ -141,12 +152,12 @@ func (e deliveryEstimate) relativeTo(native deliveryEstimate, cold bool) bool {
 }
 
 type deliveryPlan struct {
-	relative, trial     bool
-	reason              string
-	native, replacement deliveryEstimate
-	probation, cold     bool
-	preferred           C.Proxy
-	deferred            map[string]bool
+	relative, trial, rediscovery bool
+	reason                       string
+	native, replacement          deliveryEstimate
+	probation, cold              bool
+	preferred                    C.Proxy
+	deferred                     map[string]bool
 }
 
 func (p deliveryPlan) candidates(list []C.Proxy) []C.Proxy {
@@ -196,7 +207,11 @@ func (s *Smart) replacementCandidates(m *C.Metadata, members, selected, pool []C
 
 // Compute the preference and its exclusions together. The initial ranking,
 // external selection and lazy reserves must see the same eligible paths.
-func (s *Smart) planDelivery(ctx context.Context, m *C.Metadata, members, pool []C.Proxy, first C.Proxy, cached bool) (plan deliveryPlan) {
+func (s *Smart) planDelivery(ctx context.Context, m *C.Metadata, members, pool []C.Proxy, first C.Proxy, cached bool) deliveryPlan {
+	return s.planDeliveryAudited(ctx, m, members, pool, first, cached, nil)
+}
+
+func (s *Smart) planDeliveryAudited(ctx context.Context, m *C.Metadata, members, pool []C.Proxy, first C.Proxy, cached bool, audit *deliveryAudit) (plan deliveryPlan) {
 	h := s.businessHealth()
 	now := time.Now()
 	scope := businessScope(m)
@@ -212,6 +227,7 @@ func (s *Smart) planDelivery(ctx context.Context, m *C.Metadata, members, pool [
 	h.mu.Unlock()
 	native := state.history.estimate(now)
 	plan.native = native
+	audit.record(first.Name(), &state.history, native, now)
 	interactive := canSpreadDelivery(m) && !s.isBackup(ctx)
 	plan.probation = interactive && state.quality.onProbation(now)
 	plan.cold = interactive && !cached && native.replies < 3
@@ -227,6 +243,8 @@ func (s *Smart) planDelivery(ctx context.Context, m *C.Metadata, members, pool [
 		proxy C.Proxy
 		score deliveryEstimate
 		bulk  bool
+		rank  trialRank
+		ready bool
 	}
 	// A trial may borrow one head start, never a cache entry. Keep
 	// downloads, retries, media and configured fallback pools out of it.
@@ -239,18 +257,27 @@ func (s *Smart) planDelivery(ctx context.Context, m *C.Metadata, members, pool [
 		if id == current {
 			continue
 		}
-		v, known := h.delivery.Get(deliveryKey{id: id, service: scope})
+		k := deliveryKey{id: id, service: scope}
+		v, known := h.delivery.Get(k)
 		proven := false
 		if bulk {
 			shared, _ := h.delivery.Get(deliveryKey{id: id})
 			proven = now.Sub(shared.bulkSuccess) <= 15*time.Minute && !shared.downloads.probation(now)
 		}
+		if !known && !proven && !trial && audit == nil {
+			continue
+		}
+		score := v.history.estimate(now)
+		audit.record(p.Name(), &v.history, score, now)
 		if v.quality.onProbation(now) {
+			if audit != nil {
+				audit.reasons[p.Name()] = "probation"
+			}
 			probation = true
 			continue
 		}
 		if known || proven || trial {
-			candidates = append(candidates, candidate{p, v.history.estimate(now), proven})
+			candidates = append(candidates, candidate{p, score, proven, trialRank{score.replies, v.history.rediscover(now), v.lastTrial}, h.pending[k] == 0 && v.availableForTrial(now)})
 		}
 	}
 	h.mu.Unlock()
@@ -259,10 +286,17 @@ func (s *Smart) planDelivery(ctx context.Context, m *C.Metadata, members, pool [
 	var delay uint16
 	var sameTier, measured, filtered, cooling bool
 	var eligible map[string]C.Proxy
+	var reasons map[string]string
+	if audit != nil {
+		reasons = audit.reasons
+	}
 	for _, c := range candidates {
 		p, score := c.proxy, c.score
 		name := p.Name()
 		if s.getPriorityFactor(name) != tier {
+			if reasons != nil {
+				reasons[name] = "priority"
+			}
 			continue
 		}
 		sameTier = true
@@ -271,20 +305,29 @@ func (s *Smart) planDelivery(ctx context.Context, m *C.Metadata, members, pool [
 		strong := native.prefers(score) || download || compare && score.reliable() && (plan.probation || plan.cold || score.cost < native.cost)
 		relative := !strong
 		if relative && smartHop(first) != "" && smartHop(first) == smartHop(p) {
+			if reasons != nil {
+				reasons[name] = "shared_hop"
+			}
 			continue
 		}
 		unproven := relative && (!compare || bulk || !score.relativeTo(native, plan.cold))
-		if unproven && (!trial || !score.trialEligible()) {
+		if unproven && (!trial || !c.ready || !score.trialEligible()) {
+			if reasons != nil {
+				reasons[name] = "no_gain"
+			}
 			continue
 		}
 		if eligible == nil {
-			eligible = s.eligibleMembers(m, s.downloadCandidates(m, pool), false)
+			eligible = s.eligibleWithReasons(m, s.downloadCandidates(m, pool), false, nil, reasons)
 		}
 		if eligible[name] == nil {
 			filtered = true
 			continue
 		}
 		if s.sharedFailedHop(ctx, p) || h.delayed(members, p, now) {
+			if reasons != nil {
+				reasons[name] = "cooling"
+			}
 			cooling = true
 			continue
 		}
@@ -294,7 +337,8 @@ func (s *Smart) planDelivery(ctx context.Context, m *C.Metadata, members, pool [
 			if ms == 0 {
 				ms = 65535
 			}
-			if probe.proxy == nil || score.replies > probe.score.replies || score.replies == probe.score.replies && ms < delay {
+			better := c.rank.better(probe.rank) || c.rank == probe.rank && ms < delay
+			if probe.proxy == nil || better {
 				probe, delay = c, ms
 			}
 			continue
@@ -310,6 +354,7 @@ func (s *Smart) planDelivery(ctx context.Context, m *C.Metadata, members, pool [
 	}
 	if plan.preferred == nil && probe.proxy != nil && h.claimTrial(deliveryKey{id: current, service: scope}, routeID(probe.proxy), now, true) {
 		plan.trial, plan.preferred, best = true, probe.proxy, probe.score
+		plan.rediscovery = probe.rank.former
 	}
 	plan.replacement = best
 	if plan.preferred == nil {

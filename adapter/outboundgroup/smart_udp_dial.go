@@ -113,7 +113,7 @@ func (p *udpDialPlan) dial(ctx context.Context, m *C.Metadata, proxy C.Proxy, bu
 	s := p.group
 	s.notePrimaryAttempt(ctx, proxy)
 	if p.retry && len(p.reserves) > 0 {
-		index, score := s.mediaBackupIndex(p.scope, p.reserves, time.Now(), s.getPriorityFactor(p.reserves[0].Name()), p.used)
+		index, score := s.mediaBackupIndex(p.scope, p.reserves, time.Now(), s.getPriorityFactor(p.reserves[0].Name()), p.used, true)
 		spare := p.reserves[index]
 		if score > 0 && !p.used[smartHop(spare)] {
 			result, launched := s.raceMediaRetry(ctx, m, proxy, spare, budget, p.end, p.choice)
@@ -315,7 +315,17 @@ func (s *Smart) listenPrimary(ctx context.Context, metadata *C.Metadata) (pc C.P
 	if result.err == nil {
 		proxy := result.proxy
 		var winner []string
-		if !keepPin {
+		// A probationary socket is not yet a delivered route. Do not
+		// publish it as a cached winner until reply evidence clears the restriction.
+		trial := false
+		if !fixed && !keepPin && s.adaptive == nil && metadata.Type != C.INNER && streamScope(metadata) == "" {
+			v, _ := s.streams().Get(streamKey{"udp:" + businessScope(metadata), routeID(proxy), C.UDP})
+			trial = v.silence.restricted(time.Now())
+		}
+		if trial && choice.audit != nil {
+			choice.audit["udp_path_trial"] = 1
+		}
+		if !keepPin && !trial {
 			winner = s.adoptWinner(ctx, metadata, proxy, cached, members, smartPrioritySelection{}, fixed)
 		}
 		s.onDialSuccess()

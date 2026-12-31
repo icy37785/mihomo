@@ -4,6 +4,25 @@ from rollup import Rollup
 
 
 class RollupTest(unittest.TestCase):
+    def test_live_windows_are_separate_from_receipt_totals(self):
+        rows = []
+        self.info = lambda line: rows.append(json.loads(line))
+        stats = Rollup(self)
+        base = dict(time="2026-12-30T10:00:00", flow_id="private")
+        stats.record(dict(base, event="smart_route_selected", network="udp", chains=["YouTube"],
+                          candidate_audit=dict(pool_id=1, members=2, exits=2, video_cdn=1)))
+        for domain, size in (("googlevideo.com", 100), ("googlevideo.com", 0), ("live.example", 30)):
+            stats.record(dict(base, event="smart_media_window", media_domain=domain, downloaded_bytes=size))
+        stats.record(dict(base, outcome="response", downloaded_bytes=100))
+        stats.flush()
+        counts = rows[0]["counts"]
+        self.assertEqual(counts["youtube_windows"], 2)
+        self.assertEqual(counts["youtube_empty_windows"], 1)
+        self.assertEqual(counts["youtube_window_bytes"], 100)
+        self.assertEqual(counts["other_media_window_bytes"], 30)
+        self.assertEqual(counts["bytes"], 100)
+        self.assertNotIn("googlevideo.com", str(rows))
+
     def test_delta_and_eviction(self):
         rows = []
         self.info = lambda line: rows.append(json.loads(line))

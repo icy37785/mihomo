@@ -101,10 +101,15 @@ func TestSilentBurstDivertsOnlyNewServiceDials(t *testing.T) {
 	pin, _ := s.store.GetUnwrapResult(s.Name(), s.configName, key)
 	require.NotEmpty(t, pin)
 	now := time.Now()
-	for _, id := range []string{"1", "2", "3", "4", "5"} {
+	// Five overlapping requests to one target count once. Three other
+	// targets still complete a four-target burst on the same service.
+	for _, id := range []string{"1", "2", "3", "4", "5", "6", "7", "8", "9"} {
+		if id >= "6" {
+			m.ObservationHost = id + ".example.com"
+		}
 		d := &smartDelivery{Network: "tcp", EndpointID: "A", business: "service", RequestID: id, Outcome: "no_response", started: now.Add(-3 * time.Second), winner: pin, cacheKey: key}
 		d.report(s, m)
-		require.Equal(t, id == "4", d.CacheInvalidated)
+		require.Equal(t, id == "8", d.CacheInvalidated)
 	}
 	requireDeliveryPaths(t, all[1:], s.deliveryCandidates(m, all, all, now.Add(time.Second)))
 	requireDeliveryPaths(t, all[:1], s.deliveryCandidates(m, all, all[:1], now.Add(time.Second)))

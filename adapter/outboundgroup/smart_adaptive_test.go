@@ -378,3 +378,28 @@ func TestDeliveryIdleAtClose(t *testing.T) {
 		}
 	}
 }
+
+func TestTCPPostResponseClose(t *testing.T) {
+	s := newTCPContractGroup(t)
+	for _, tc := range []struct {
+		err     error
+		outcome string
+	}{
+		{io.EOF, "response"}, {io.ErrClosedPipe, "canceled"}, {errors.New("stream closed"), "response_then_close"},
+		{errors.New("stream closed: connection reset"), "response_then_error"}, {syscall.ECONNRESET, "response_then_error"},
+	} {
+		info := &statistic.TrackerInfo{Metadata: auditMetadata()}
+		info.DownloadTotal.Store(8800)
+		info.NoteRelayEnd(false, tc.err)
+		d := &smartDelivery{EndpointID: "route", business: "web", Network: "tcp", ConfigurationID: smartexternal.Default.Identity().ConfigurationID, readErr: &A.TypedValue[error]{}, writeErr: &A.TypedValue[error]{}}
+		d.firstResponse(80)
+		d.readErr.Store(tc.err)
+		d.finish(s, adaptiveTracker{info: info})
+		require.Equal(t, tc.outcome, d.Outcome)
+		if tc.outcome == "response_then_close" {
+			require.False(t, d.evaluable())
+			require.EqualValues(t, 80, *d.FirstResponseMS)
+			require.Empty(t, d.HealthAction)
+		}
+	}
+}

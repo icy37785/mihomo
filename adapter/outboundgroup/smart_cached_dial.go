@@ -306,8 +306,8 @@ func (s *Smart) distinctAlternates(ctx context.Context, m *C.Metadata, members, 
 		}
 	}
 	candidates := s.orderBusinessTCP(ctx, members, append(other, shared...))
-	if len(candidates) > 2 && s.adaptive == nil && s.fallback == nil && !s.isBackup(ctx) && canSpreadDelivery(m) && choice.proxy == nil {
-		if s.rotateReserve(ctx, m, members, first, candidates, time.Now()) && choice.audit != nil {
+	if len(candidates) >= 2 && s.adaptive == nil && s.fallback == nil && !s.isBackup(ctx) && canSpreadDelivery(m) && choice.proxy == nil {
+		if s.rotateReserve(ctx, m, members, pool, eligible, first, candidates, time.Now()) && choice.audit != nil {
 			choice.audit["delivery_trial"] = 1
 		}
 	}
@@ -346,11 +346,11 @@ func distinctTCPRoutes(ids map[string]string, ranked []C.Proxy) []C.Proxy {
 }
 
 // Only rotate the second reserve when neither backup has proven quality. Never add a dial, start an earlier race or move the primary.
-func (s *Smart) rotateReserve(ctx context.Context, m *C.Metadata, members []C.Proxy, first C.Proxy, list []C.Proxy, now time.Time) bool {
+func (s *Smart) rotateReserve(ctx context.Context, m *C.Metadata, members, pool []C.Proxy, eligible map[string]C.Proxy, first C.Proxy, list []C.Proxy, now time.Time) bool {
 	h := s.businessHealth()
 	key := deliveryKey{id: routeID(first), service: businessScope(m)}
 	tier, hop := s.getPriorityFactor(first.Name()), smartHop(first)
-	if len(list) < 3 || s.getPriorityFactor(list[1].Name()) != tier {
+	if len(list) < 2 || s.getPriorityFactor(list[1].Name()) != tier {
 		return false
 	}
 	backupIDs := [2]string{routeID(list[0]), routeID(list[1])}
@@ -373,18 +373,56 @@ func (s *Smart) rotateReserve(ctx context.Context, m *C.Metadata, members []C.Pr
 	if !due {
 		return false
 	}
-	for offset := 0; offset < len(list)-2; offset++ {
-		i := 2 + (int(now.Unix()/30)+offset)%(len(list)-2)
-		p := list[i]
-		if s.getPriorityFactor(p.Name()) != tier || hop != "" && hop == smartHop(p) || s.sharedFailedHop(ctx, p) || h.delayed(members, p, now) {
+	// Use the original, strictly eligible pool even when historical
+	// weights only returned two backups. Never replace the first reserve.
+	ids := s.routes(members).ids
+	var best C.Proxy
+	var rank trialRank
+	for _, p := range pool {
+		id := ids[p.Name()]
+		if eligible[p.Name()] == nil || id == key.id || id == backupIDs[0] || id == backupIDs[1] ||
+			s.getPriorityFactor(p.Name()) != tier || hop != "" && hop == smartHop(p) || s.sharedFailedHop(ctx, p) || h.delayed(members, p, now) {
 			continue
 		}
-		if h.claimTrial(key, routeID(p), now, false) {
-			list[1], list[i] = list[i], list[1]
-			return true
+		k := deliveryKey{id: id, service: key.service}
+		h.mu.Lock()
+		v, _ := h.delivery.Get(k)
+		pending := h.pending[k] > 0
+		h.mu.Unlock()
+		e := v.history.estimate(now)
+		if pending || !v.availableForTrial(now) || !e.trialEligible() {
+			continue
+		}
+		r := trialRank{e.replies, v.history.rediscover(now), v.lastTrial}
+		if best == nil || r.better(rank) {
+			best, rank = p, r
 		}
 	}
-	return false
+	if best == nil || !h.claimTrial(key, routeID(best), now, false) {
+		return false
+	}
+	list[1] = best
+	return true
+}
+
+type trialRank struct {
+	replies int
+	former  bool
+	last    time.Time
+}
+
+func (r trialRank) better(other trialRank) bool {
+	if r.replies != other.replies {
+		return r.replies > other.replies
+	}
+	if r.former != other.former {
+		return r.former
+	}
+	return r.last.Before(other.last)
+}
+
+func (v deliveryState) availableForTrial(now time.Time) bool {
+	return !now.Before(v.until) && !now.Before(v.quality.avoidUntil) && !v.quality.onProbation(now) && now.Sub(v.lastTrial) >= 2*time.Minute
 }
 
 const deliveryTrialInterval = 30 * time.Second
@@ -408,9 +446,15 @@ func (h *smartDialHealth) claimTrial(key deliveryKey, peer string, now time.Time
 	}
 	k := deliveryKey{id: peer, service: key.service}
 	v, _ := h.delivery.Get(k)
-	if h.pending[k] > 0 || v.quality.onProbation(now) || !v.history.estimate(now).trialEligible() {
+	if h.pending[k] > 0 || !v.availableForTrial(now) || !v.history.estimate(now).trialEligible() {
 		return false
 	}
+	// Spend old proof once. The trial must earn new evidence on delivery.
+	if primary && v.history.rediscover(now) {
+		v.history.provenAt = time.Time{}
+	}
+	v.lastTrial = now
+	h.delivery.Set(k, v)
 	current.reserveTrial = now
 	h.delivery.Set(key, current)
 	return true

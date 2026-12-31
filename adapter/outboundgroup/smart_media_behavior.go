@@ -72,38 +72,26 @@ func smartMediaDomain(host string) string {
 	}
 }
 
-// Two consecutive download windows or independent, non-overlapping segments.
-// A handshake, idle socket or a single page transfer cannot train the role.
-func (d *smartDelivery) observeRole(now time.Time, up, down int64, sustained, completed bool) {
-	if d.mediaHost == "" || d.mixed.Load() || d.started.IsZero() || d.Purpose == "download" || d.Purpose == "communication" || d.Purpose == "latency" ||
-		up <= 0 || down < 256<<10 || up > down/8 || now.Sub(d.started) < time.Second {
+// A single sustained transfer proves capacity, not playback. Only separate
+// completed segments teach a new host role. Keep bulk and API traffic on
+// ordinary delivery feedback even when their byte counters look like video.
+func (d *smartDelivery) observeSegment(now time.Time) {
+	if d.stream != "" || d.mediaHost == "" || d.mixed.Load() || d.started.IsZero() || d.Outcome != "response" ||
+		d.Purpose == "download" || d.Purpose == "communication" || d.Purpose == "latency" ||
+		d.Uploaded <= 0 || d.Downloaded < 256<<10 || d.Downloaded > 4<<20 || d.Uploaded > d.Downloaded/8 ||
+		now.Sub(d.started) < time.Second || now.Sub(d.started) > 15*time.Second {
 		return
 	}
-	if !sustained {
-		if !completed || now.Sub(d.started) > 15*time.Second || down > 4<<20 {
-			return
+	repeated := false
+	mediaSegments.Compute(d.mediaHost, func(last time.Time, ok bool) (time.Time, bool) {
+		if ok && !d.started.After(last) {
+			return last, false
 		}
-		repeated := false
-		mediaSegments.Compute(d.mediaHost, func(last time.Time, ok bool) (time.Time, bool) {
-			if ok && !d.started.After(last) {
-				return last, false
-			}
-			repeated = ok && now.Sub(last) < 90*time.Second
-			return now, false
-		})
-		if !repeated {
-			return
-		}
+		repeated = ok && now.Sub(last) < 90*time.Second
+		return now, false
+	})
+	if repeated {
+		learnedMediaHosts.Set(d.mediaHost, struct{}{})
+		d.markMedia()
 	}
-	learnedMediaHosts.Set(d.mediaHost, struct{}{})
-	d.markMedia()
-}
-
-func (d *smartDelivery) observeWeakRole(now time.Time) {
-	if d == nil || d.stream != "" || d.mediaHost == "" || d.Network != "udp" ||
-		!weakPayload(d.Uploaded, d.Downloaded, time.Duration(d.LifetimeMS)*time.Millisecond) {
-		return
-	}
-	learnedMediaHosts.Set(d.mediaHost, struct{}{})
-	d.markMedia()
 }
