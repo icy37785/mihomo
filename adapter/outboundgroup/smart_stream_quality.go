@@ -11,6 +11,8 @@ import (
 const (
 	streamUDPWeakBytes = 128 << 10
 	streamUDPWeakLife  = 2 * time.Second
+	plainUDPMinUpload  = 1200
+	plainUDPReplyWait  = 2 * time.Second
 	streamMemory       = 45 * time.Minute
 	streamIssueWindow  = 30 * time.Minute
 	streamFastRate     = 1 << 20
@@ -425,7 +427,7 @@ func (s *Smart) admitUDPTrial(key streamKey, now time.Time) (allowed bool) {
 // writes within the same business policy and never promote a small reply.
 func (s *Smart) udpReplyEvidence(d *smartDelivery, now time.Time) (avoid bool) {
 	reply := d.Outcome == "response" && d.Downloaded > 0 && d.FirstResponseMS != nil
-	if d.mixed.Load() || !reply && !d.unanswered(now, 2400, 2*time.Second) {
+	if d.mixed.Load() || !reply && !d.unanswered(now, plainUDPMinUpload, plainUDPReplyWait) {
 		return false
 	}
 	key := streamKey{"udp:" + d.business, d.EndpointID, C.UDP}

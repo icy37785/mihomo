@@ -558,6 +558,27 @@ func TestSegmentDeliveryRanking(t *testing.T) {
 	require.False(t, changed)
 }
 
+func TestPlainUDPLowUploadStillCounts(t *testing.T) {
+	a := smartUDPTestProxy{name: "bad", udp: true}
+	b := smartUDPTestProxy{name: "good", udp: true}
+	s := smartUDPTestGroup(t, a, b)
+	m := fallbackMetadata()
+	m.NetWork = C.UDP
+	m.SmartBusiness = "google"
+	now := time.Now()
+	record := func(at time.Time, host string, uploaded int64) string {
+		m.Host = host
+		d := &smartDelivery{Network: "udp", business: m.SmartBusiness, EndpointID: routeID(a), Outcome: "unobserved", Uploaded: uploaded, started: at.Add(-3 * time.Second)}
+		d.written.Store(d.started)
+		d.applyFeedback(s, m, at)
+		return d.HealthAction
+	}
+	require.Equal(t, "udp_miss", record(now.Add(-6*time.Minute), "one.example", 1200))
+	require.Equal(t, "udp_miss", record(now.Add(-3*time.Minute), "two.example", 1200))
+	require.Equal(t, "udp_path_avoid", record(now, "three.example", 1200))
+	require.NotEmpty(t, s.streamCandidates(m, []C.Proxy{a, b}, []C.Proxy{a, b}, now.Add(time.Second)))
+}
+
 func TestPlainUDPProbationBoundaries(t *testing.T) {
 	s := smartUDPTestGroup(t)
 	now := time.Now()
